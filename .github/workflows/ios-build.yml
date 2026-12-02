@@ -1,0 +1,66 @@
+name: Build unsigned iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set build metadata
+        id: metadata
+        run: |
+          VERSION="$(sed -n 's/^MARKETING_VERSION = //p' 'Sources/iOS&iPadOS/Config/Shared.xcconfig' | head -n 1)"
+          test -n "$VERSION"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "BUILD_NUMBER=$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "build_number=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+
+      - name: Build unsigned iOS app
+        run: |
+          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/ios-derived-data" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+            DEVELOPMENT_TEAM= \
+            IPHONEOS_DEPLOYMENT_TARGET=16.0 \
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            build
+
+      - name: Package and verify IPA
+        run: |
+          APP="$RUNNER_TEMP/ios-derived-data/Build/Products/Release-iphoneos/CodaIOS.app"
+          IPA="$GITHUB_WORKSPACE/CodaIOS-unsigned-$VERSION-$BUILD_NUMBER.ipa"
+          test -d "$APP"
+          test -f "$APP/Info.plist"
+          MINIMUM_IOS_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
+          test "$MINIMUM_IOS_VERSION" = "16.0"
+          test ! -e "$APP/_CodeSignature"
+          test ! -e "$APP/embedded.mobileprovision"
+          mkdir -p "$RUNNER_TEMP/ipa/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/ipa/Payload/"
+          (cd "$RUNNER_TEMP/ipa" && /usr/bin/zip -qry "$IPA" Payload)
+          /usr/bin/unzip -tq "$IPA"
+          /usr/bin/unzip -Z1 "$IPA" | grep -Fxq 'Payload/CodaIOS.app/Info.plist'
+
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodaIOS-unsigned-${{ steps.metadata.outputs.version }}-${{ steps.metadata.outputs.build_number }}
+          path: CodaIOS-unsigned-${{ steps.metadata.outputs.version }}-${{ steps.metadata.outputs.build_number }}.ipa
+          if-no-files-found: error
+          retention-days: 14
