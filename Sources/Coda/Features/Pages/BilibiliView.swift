@@ -445,7 +445,7 @@ struct BilibiliQRLoginView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var qr: BilibiliQR?
     @State private var refreshID = UUID()
-    @State private var forceRefresh = true
+    @State private var forceRefresh = false
     @State private var isWaiting = false
     @State private var status = "正在获取二维码…"
     @State private var error: String?
@@ -489,14 +489,11 @@ struct BilibiliQRLoginView: View {
         isWaiting = true
         defer { isWaiting = false }
         do {
-            if forceRefresh || qr == nil {
-                status = "正在获取二维码…"
-                let newQR = try await BilibiliIOSAPI.shared.qrCode()
-                try Task.checkCancellation()
-                qr = newQR
-                forceRefresh = false
-            }
-            guard let code = qr else { return }
+            if forceRefresh || qr == nil { status = "正在获取二维码…" }
+            let code = try await BilibiliIOSAPI.shared.qrCode(forceRefresh: forceRefresh)
+            try Task.checkCancellation()
+            qr = code
+            forceRefresh = false
             error = nil
             status = "请使用哔哩哔哩 App 扫码并确认"
             while !Task.isCancelled {
@@ -525,7 +522,7 @@ struct BilibiliQRLoginView: View {
     }
 
     private func resumePolling() {
-        guard !isWaiting, qr != nil else { return }
+        guard !isWaiting else { return }
         forceRefresh = false
         refreshID = UUID()
     }

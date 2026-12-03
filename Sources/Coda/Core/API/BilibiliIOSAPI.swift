@@ -120,8 +120,10 @@ final class BilibiliIOSAPI {
     private static let apiOrigin = "https://api.bilibili.com"
     private static let passportOrigin = "https://passport.bilibili.com"
     private static let credentialKey = "bilibili.ios.session.v1"
+    private static let pendingQRKey = "bilibili.ios.qr.pending.v1"
     private let session: URLSession
     private(set) var cookie: String
+    private var pendingQR: BilibiliQR?
     private var verifiedLoginCache: (cookie: String, accountID: Int64, nickname: String, verifiedAt: Date)?
     private var passportCookie = ""
     private var searchVisitorCookie = ""
@@ -134,7 +136,16 @@ final class BilibiliIOSAPI {
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         session = URLSession(configuration: configuration)
-        cookie = (ProviderCredentialDefaults.shared.dictionary(forKey: Self.credentialKey) as? [String: String])?["cookie"] ?? ""
+        let credentials = ProviderCredentialDefaults.shared
+        cookie = (credentials.dictionary(forKey: Self.credentialKey) as? [String: String])?["cookie"] ?? ""
+        if let saved = credentials.dictionary(forKey: Self.pendingQRKey) as? [String: String],
+           let key = saved["key"], !key.isEmpty,
+           let text = saved["url"], let url = URL(string: text),
+           url.scheme?.lowercased() == "https",
+           ["account.bilibili.com", "passport.bilibili.com"].contains(url.host?.lowercased() ?? ""),
+           url.user == nil, url.password == nil, url.port == nil {
+            pendingQR = BilibiliQR(key: key, url: url)
+        }
     }
 
     var isLoggedIn: Bool { !cookie.isEmpty }
@@ -170,6 +181,7 @@ final class BilibiliIOSAPI {
                   let nickname = data["uname"] as? String else {
                 throw BilibiliAPIError.notLoggedIn
             }
+            try clearPendingQR()
             guard ProviderCredentialDefaults.shared.set(["cookie": importedCookie], forKey: Self.credentialKey) else {
                 throw MusicProviderError.storage(ProviderCredentialDefaults.shared.lastError ?? -1)
             }
@@ -181,7 +193,8 @@ final class BilibiliIOSAPI {
         }
     }
 
-    func qrCode() async throws -> BilibiliQR {
+    func qrCode(forceRefresh: Bool = false) async throws -> BilibiliQR {
+        if !forceRefresh, let pendingQR { return pendingQR }
         passportCookie = ""
         let result = try await passportRequest("/x/passport-login/web/qrcode/generate")
         guard let data = result["data"] as? [String: Any],
@@ -192,7 +205,14 @@ final class BilibiliIOSAPI {
               let key = data["qrcode_key"] as? String, !key.isEmpty else {
             throw BilibiliAPIError.invalidLoginResponse(200)
         }
-        return BilibiliQR(key: key, url: url)
+        let newQR = BilibiliQR(key: key, url: url)
+        guard ProviderCredentialDefaults.shared.set(
+            ["key": newQR.key, "url": newQR.url.absoluteString], forKey: Self.pendingQRKey
+        ) else {
+            throw MusicProviderError.storage(ProviderCredentialDefaults.shared.lastError ?? -1)
+        }
+        pendingQR = newQR
+        return newQR
     }
 
     func pollQR(_ key: String) async throws -> BilibiliQRStatus {
@@ -218,6 +238,7 @@ final class BilibiliIOSAPI {
                       let nickname = data["uname"] as? String else {
                     throw BilibiliAPIError.notLoggedIn
                 }
+                try clearPendingQR()
                 guard ProviderCredentialDefaults.shared.set(["cookie": value], forKey: Self.credentialKey) else {
                     throw MusicProviderError.storage(ProviderCredentialDefaults.shared.lastError ?? -1)
                 }
@@ -239,6 +260,7 @@ final class BilibiliIOSAPI {
     }
 
     func logout() throws {
+        try clearPendingQR()
         ProviderCredentialDefaults.shared.removeObject(forKey: Self.credentialKey)
         if let error = ProviderCredentialDefaults.shared.lastError {
             throw MusicProviderError.storage(error)
@@ -246,6 +268,14 @@ final class BilibiliIOSAPI {
         cookie = ""
         verifiedLoginCache = nil
         wbiSaltCache = nil
+    }
+
+    private func clearPendingQR() throws {
+        ProviderCredentialDefaults.shared.removeObject(forKey: Self.pendingQRKey)
+        if let error = ProviderCredentialDefaults.shared.lastError {
+            throw MusicProviderError.storage(error)
+        }
+        pendingQR = nil
     }
 
     func search(_ text: String, page: Int = 1, pageSize: Int = 20) async throws -> [BilibiliVideo] {
