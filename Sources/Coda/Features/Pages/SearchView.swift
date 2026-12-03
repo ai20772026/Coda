@@ -880,7 +880,7 @@ struct SearchView: View {
 
     private func playlistCards(_ items: some Collection<PlaylistSummary>) -> some View {
         let playlists = Array(items)
-        ForEach(playlists) { playlist in
+        return ForEach(playlists) { playlist in
             NavigationLink(value: Destination.playlist(playlist.id)) {
                 PlaylistCoverCard(playlist: playlist)
             }
