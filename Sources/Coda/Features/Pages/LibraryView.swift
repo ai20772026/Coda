@@ -8,7 +8,7 @@ struct LibraryView: View {
     @EnvironmentObject private var account: AccountStore
     @State private var showSettings = false
     #if os(iOS)
-    @ObservedObject private var bilibiliPlayback = BilibiliPlaybackController.shared
+    @ObservedObject private var player = PlayerService.shared
     #endif
     @State private var showNewPlaylist = false
     @State private var newPlaylistName = ""
@@ -33,9 +33,10 @@ struct LibraryView: View {
         .textCase(nil)
         #if os(iOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if bilibiliPlayback.hasBilibiliTrack {
-                BilibiliMiniPlayer(playback: bilibiliPlayback)
-                    .padding(.horizontal)
+            if player.currentTrack?.platformSong?.source == .bilibili {
+                IOSMiniPlayerBar(presentation: .legacyOverlay)
+                    .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
+                    .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
                     .padding(.top, 8)
                     .padding(.bottom, 4)
             }
