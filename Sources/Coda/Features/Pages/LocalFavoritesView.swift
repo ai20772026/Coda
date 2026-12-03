@@ -18,7 +18,8 @@ struct LocalFavoritesView: View {
                 if trackLayout.usesPanel {
                     MusicLibraryHeader(title: "本地收藏夹", icon: "bookmark.fill",
                                        tracks: favorites.tracks, filter: $filter, sort: $sort) {
-                        player.play(tracks: displayedTracks, source: .none, context: .recents)
+                        player.play(tracks: displayedTracks, source: .none, context: .recents,
+                                    allowsMixedProviders: true)
                     }
                 } else {
                     HStack {
@@ -27,7 +28,8 @@ struct LocalFavoritesView: View {
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
-                            player.play(tracks: displayedTracks, source: .none, context: .recents)
+                            player.play(tracks: displayedTracks, source: .none, context: .recents,
+                                        allowsMixedProviders: true)
                         } label: {
                             Label("播放全部", systemImage: "play.fill")
                                 .font(Theme.Typography.body.weight(.semibold))
@@ -55,6 +57,7 @@ struct LocalFavoritesView: View {
                           showsLikeButton: true,
                           showsAlbumSubtitle: trackLayout.usesPanel,
                           columns: trackLayout.columns,
+                          allowsMixedProviders: true,
                           context: .recents,
                           layout: layout)
         } footer: {

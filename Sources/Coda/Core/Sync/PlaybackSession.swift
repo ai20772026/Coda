@@ -14,6 +14,7 @@ struct PlaybackSession: Codable, Equatable {
     let shuffled: Bool
     let automaticOrder: Bool
     let isFM: Bool
+    var allowsMixedProviders = false
     let progress: TimeInterval
 
     func validate() throws {
@@ -49,6 +50,7 @@ extension PlaybackSession {
         let shuffled: Bool
         let automaticOrder: Bool
         let isFM: Bool
+        let allowsMixedProviders: Bool?
         let progress: TimeInterval
     }
 
@@ -62,7 +64,8 @@ extension PlaybackSession {
                   playNext: try snapshot.playNext.map { try snapshot.tracks.referencedTrack(at: $0) },
                   source: snapshot.source, repeatMode: snapshot.repeatMode,
                   shuffled: snapshot.shuffled, automaticOrder: snapshot.automaticOrder,
-                  isFM: snapshot.isFM, progress: snapshot.progress)
+                  isFM: snapshot.isFM, allowsMixedProviders: snapshot.allowsMixedProviders ?? false,
+                  progress: snapshot.progress)
         try validate()
     }
 
@@ -77,6 +80,6 @@ extension PlaybackSession {
                      currentTrack: currentTrack, playNext: playNext, accountID: accountID,
                      currentIndex: currentIndex, source: source, repeatMode: repeatMode,
                      shuffled: shuffled, automaticOrder: automaticOrder, isFM: isFM,
-                     progress: progress).encode(to: encoder)
+                     allowsMixedProviders: allowsMixedProviders, progress: progress).encode(to: encoder)
     }
 }

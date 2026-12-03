@@ -731,20 +731,25 @@ enum NeteaseAPI {
         }
     }
 
-    static func songAudioQualityOptions(id: Int) async throws -> [AudioQualityOption] {
+    static func songAudioQualityOptions(id: Int, providerOverride: MusicProvider? = nil) async throws -> [AudioQualityOption] {
         if await PlatformMusicAPI.shared.isBilibiliTrack(id) { return [] }
-        if MusicProviderContext.shared.current != .netease {
-            return try await PlatformMusicAPI.shared.songAudioQualityOptions(id: id)
+        let provider = providerOverride ?? MusicProviderContext.shared.current
+        if provider != .netease {
+            return try await PlatformMusicAPI.shared.songAudioQualityOptions(
+                id: id, providerOverride: provider
+            )
         }
-        try MusicProviderContext.shared.requireNetease()
+        if providerOverride == nil { try MusicProviderContext.shared.requireNetease() }
         guard id > 0 else { throw MusicProviderError.missingTrack }
         struct Response: Decodable { let songs: [SongQualityDetail] }
         let c = "[{\"id\":\(id)}]"
         let ticket = MusicProviderContext.shared.ticket
-        let options = try await eapi(Response.self, "/v3/song/detail", ["c": c]).songs.first?.options ?? []
+        let options = try await eapi(Response.self, "/v3/song/detail", ["c": c], requireNetease: false).songs.first?.options ?? []
         var checked = options.filter { ![.lossless, .hires].contains($0.quality) }
         for option in options where [.lossless, .hires].contains(option.quality) {
-            let data = try? await songURL(ids: [id], level: option.quality.rawValue).first { $0.id == id }
+            let data = try? await songURL(
+                ids: [id], level: option.quality.rawValue, providerOverride: provider
+            ).first { $0.id == id }
             try Task.checkCancellation()
             try MusicProviderContext.shared.check(ticket)
             guard let data, data.url?.isEmpty == false, data.freeTrialInfo == nil,
@@ -771,13 +776,19 @@ enum NeteaseAPI {
     /// The playback endpoint can already return the best available resource for
     /// a higher request. Probe intermediate tiers only if they can improve it.
     static func preferredSongURL(id: Int, quality: AudioQuality, alwaysHighest: Bool,
-                                 using client: NeteaseClient = .shared) async throws -> SongURLData? {
+                                 using client: NeteaseClient = .shared,
+                                 providerOverride: MusicProvider? = nil) async throws -> SongURLData? {
         let context = MusicProviderContext.shared
         let ticket = context.ticket
         if await PlatformMusicAPI.shared.isBilibiliTrack(id) {
             return try await PlatformMusicAPI.shared.songURLs(ids: [id], level: quality.rawValue).first
         }
-        if context.current != .netease { return try await PlatformMusicAPI.shared.songURLs(ids: [id], level: quality.rawValue).first }
+        let provider = providerOverride ?? context.current
+        if provider != .netease {
+            return try await PlatformMusicAPI.shared.songURLs(
+                ids: [id], level: quality.rawValue, providerOverride: provider
+            ).first
+        }
         guard id > 0 else { throw MusicProviderError.missingTrack }
         let authentication = client.authenticationFingerprint
         let ranks = AudioQuality.allCases
@@ -794,7 +805,9 @@ enum NeteaseAPI {
             let candidateRank = ranks.firstIndex(of: candidate) ?? 0
             if best?.freeTrialInfo == nil, bestRank >= candidateRank { break }
             do {
-                let results = try await songURL(ids: [id], level: candidate.rawValue, using: client)
+                let results = try await songURL(
+                    ids: [id], level: candidate.rawValue, using: client, providerOverride: provider
+                )
                 try context.check(ticket)
                 guard client.authenticationFingerprint == authentication else { throw CancellationError() }
                 let result = results.first { $0.id == id }
@@ -830,7 +843,8 @@ enum NeteaseAPI {
         let data: [SongURLData]
     }
 
-    static func songURL(ids: [Int], level: String, using client: NeteaseClient = .shared) async throws -> [SongURLData] {
+    static func songURL(ids: [Int], level: String, using client: NeteaseClient = .shared,
+                        providerOverride: MusicProvider? = nil) async throws -> [SongURLData] {
         let context = MusicProviderContext.shared
         let ticket = context.ticket
         // Platform tracks already registered in the Coda catalog can be
@@ -845,7 +859,12 @@ enum NeteaseAPI {
         if includesBilibiliTrack {
             return try await PlatformMusicAPI.shared.songURLs(ids: ids, level: level)
         }
-        if context.current != .netease { return try await PlatformMusicAPI.shared.songURLs(ids: ids, level: level) }
+        let provider = providerOverride ?? context.current
+        if provider != .netease {
+            return try await PlatformMusicAPI.shared.songURLs(
+                ids: ids, level: level, providerOverride: provider
+            )
+        }
         let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
         var payload: [String: Any] = ["ids": idString, "level": level, "encodeType": "flac"]
         if level == "sky" { payload["immerseType"] = "c51" }

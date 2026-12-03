@@ -218,9 +218,10 @@ final class PlatformMusicAPI {
         return cachedCount > incomingCount ? cached : incoming
     }
 
-    func song(_ id: Int) throws -> ProviderSong {
+    func song(_ id: Int, providerOverride: MusicProvider? = nil) throws -> ProviderSong {
+        let expectedProvider = providerOverride ?? provider
         guard let song = catalog.songs[id],
-              song.source == .bilibili || source(song.source) == provider else {
+              song.source == .bilibili || source(song.source) == expectedProvider else {
             throw MusicProviderError.missingTrack
         }
         return song
@@ -829,8 +830,8 @@ final class PlatformMusicAPI {
         let summary = try Self.decode(ArtistSummary.self, ["id": id, "name": item.name, "picUrl": item.coverURL?.absoluteString ?? ""])
         return .init(artist: summary, hotSongs: try tracks(songs))
     }
-    func songAudioQualityOptions(id: Int) async throws -> [AudioQualityOption] {
-        let item = try song(id)
+    func songAudioQualityOptions(id: Int, providerOverride: MusicProvider? = nil) async throws -> [AudioQualityOption] {
+        let item = try song(id, providerOverride: providerOverride)
         if item.kugouCloud != nil { return [] }
         let ticket = MusicProviderContext.shared.ticket
         if item.source == .qishui, let trackID = item.qishui?.trackID {
@@ -872,12 +873,12 @@ final class PlatformMusicAPI {
         return KugouMusicAPI.metadataQualities(metadata).compactMap { AudioQuality(rawValue: $0.rawValue) }
     }
 
-    func songURLs(ids: [Int], level: String) async throws -> [SongURLData] {
+    func songURLs(ids: [Int], level: String, providerOverride: MusicProvider? = nil) async throws -> [SongURLData] {
         let ticket = MusicProviderContext.shared.ticket
         var result: [SongURLData] = []
         let quality = ProviderAudioQuality(rawValue: level) ?? .hires
         for id in ids {
-            let item = try song(id)
+            let item = try song(id, providerOverride: providerOverride)
             if item.source == .bilibili {
                 #if os(iOS)
                 guard let reference = item.bilibili else { throw MusicProviderError.missingTrack }
@@ -898,7 +899,7 @@ final class PlatformMusicAPI {
             let url: String?
             var actualLevel: String?
             var refusal: Error?
-            if provider == .qishui {
+            if item.source == .qishui {
                 guard let trackID = item.qishui?.trackID else { throw MusicProviderError.missingTrack }
                 let resource = try await QishuiMusicAPI.shared.playback(trackID: trackID, quality: AudioQuality(rawValue: level))
                 try MusicProviderContext.shared.check(ticket)
@@ -907,7 +908,7 @@ final class PlatformMusicAPI {
                     "br": resource.bitrate ?? 0, "size": resource.size, "type": resource.format, "level": resource.level.rawValue
                 ]))
                 continue
-            } else if provider == .bodian {
+            } else if item.source == .bodian {
                 guard let reference = item.bodian else { throw MusicProviderError.missingTrack }
                 let resource: BodianMusicAPI.PlaybackResource?
                 do { resource = try await BodianMusicAPI.shared.playback(reference, quality: AudioQuality(rawValue: level)) }
@@ -925,13 +926,13 @@ final class PlatformMusicAPI {
                 object["level"] = resource?.quality.rawValue
                 result.append(try Self.decode(SongURLData.self, object))
                 continue
-            } else if provider == .qq {
+            } else if item.source == .qq {
                 guard let mid = item.qqMid else { throw MusicProviderError.missingTrack }
                 let resolved = try await QQMusicAPI.shared.playback(songmid: mid, mediaMid: item.qqMediaMid, quality: quality)
                 url = resolved.result?.url
                 actualLevel = resolved.result?.quality?.rawValue
                 refusal = resolved.refusal
-            } else {
+            } else if item.source == .kugou {
                 if item.kugouCloud != nil {
                     url = try await KugouMusicAPI.shared.userCloudURL(song: item)
                 } else {
@@ -940,6 +941,8 @@ final class PlatformMusicAPI {
                     actualLevel = resolved.result?.quality?.rawValue
                     refusal = resolved.refusal
                 }
+            } else {
+                throw MusicProviderError.unsupported
             }
             try MusicProviderContext.shared.check(ticket)
             // A single song reports why it was refused; a batch keeps going.

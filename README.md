@@ -176,6 +176,25 @@
 
 欢迎加入 [Coda Telegram 交流群](https://t.me/+pn4N_e-CBCZiMTc9)，交流使用心得、反馈问题与建议。
 
+## 哔哩哔哩 iOS 实现
+
+哔哩哔哩作为 iOS 专用内容源接入，不会被伪装成网易云或其他音乐平台，也不改变全局平台选择。浏览、账号和接口逻辑集中在 [BilibiliIOSAPI.swift](Sources/Coda/Core/API/BilibiliIOSAPI.swift)，页面和播放适配位于 [BilibiliView.swift](Sources/Coda/Features/Pages/BilibiliView.swift)。
+
+- **账号与扫码登录**：单独生成并轮询二维码，支持等待扫码、已扫码、过期和确认状态。登录确认后再通过个人信息接口校验账号；会话凭证和待确认二维码分别保存在系统 Keychain。退出登录会清除本机凭证。启用 Coda 同步时，可将已验证账号写入用户配置的同步仓库，并在另一台设备上重新校验后导入。
+- **视频发现与识别**：独立页面提供推荐、动态、收藏夹和搜索，并支持分页、搜索建议。搜索可识别 BV 号、普通视频链接及 `b23.tv` 短链；解析短链时校验最终跳转域名。视频详情保留 aid、BV 号、分 P 的 cid 与页码，也读取 UGC 合集的分集信息。
+- **统一播放队列**：每个分 P 映射为 Coda 的 `Track` / `ProviderSong`，并附带 `BilibiliTrackReference`（BV 号、aid、cid、页码等）。这样可以复用播放器队列、迷你播放条和正在播放界面，同时仍按曲目来源调用 B 站接口。iOS 播放解析从 DASH 音频流中选择兼容的 AAC 音质；仅在确认视频完整且只有单段时才使用单段流回退，试看内容不会被当成完整歌曲播放。
+- **收藏与账号状态**：账号管理入口打开 B 站浏览页；视频详情可查看收藏夹、创建收藏夹并添加或移除视频。播放器收藏按钮使用 B 站专属收藏接口和状态缓存，不调用当前音乐平台的收藏接口。
+- **视频附加内容**：详情页按需加载评论与楼中楼回复，支持发送、回复和点赞；弹幕 XML 被解析成带时间、模式及颜色的消息列表；章节、字幕列表和字幕时间轴文本也由独立接口加载。它们作为视频详情内容呈现，不会混入音乐歌词数据。
+
+实现和数据流相关的入口：
+
+1. [MusicAccountsSection.swift](Sources/Coda/Features/Pages/MusicAccountsSection.swift) 提供 iOS 账号卡片及扫码登录、浏览页入口。
+2. `BilibiliViewModel` 负责分页和视图状态；`BilibiliPlaybackController` 将视频分 P 转成平台曲目。
+3. [PlaybackSourceResolver.swift](Sources/Coda/Core/Player/PlaybackSourceResolver.swift) 对 B 站曲目走 iOS 专用音频解析；[PlatformMusicAPI.swift](Sources/Coda/Core/API/PlatformMusicAPI.swift) 保留注册曲目的来源元数据，供队列和通用曲目能力识别。
+4. [AccountStore.swift](Sources/Coda/Core/Storage/AccountStore.swift) 负责当前曲目的 B 站收藏状态与操作；[BilibiliLoginSync.swift](Sources/Coda/Core/Sync/BilibiliLoginSync.swift) 负责可选的登录凭证同步。
+
+接口响应采用显式结构校验，登录、无音频、试看及不可识别响应会返回可见错误，而不是伪造可播放结果。收藏状态解析和凭证同步的回归测试分别位于 [BilibiliFavoriteParsingTests.swift](Tests/CodaCoreTests/BilibiliFavoriteParsingTests.swift) 与 [BilibiliSyncTests.swift](Tests/CodaCoreTests/BilibiliSyncTests.swift)。
+
 ## 站在开源的肩膀上
 
 以下开源仓库让 Coda 成为可能；方式为「参考」的仓库仅作为接口协议或视觉参考，未复制源码：

@@ -25,6 +25,15 @@ struct PlaybackResolutionTests {
         UnblockStream(url: URL(string: "https://\(host)/a.mp3")!, quality: .exhigh)
     }
 
+    @Test @MainActor func sourceProviderComesFromTheTrackMetadata() {
+        let song = ProviderSong(
+            id: -42, name: "song", artists: "artist", album: "album",
+            coverURL: nil, duration: 60, source: .qq, qqMid: "qq-mid"
+        )
+        let track = Track(id: -42, song: song, artists: [], album: AlbumRef(id: 0, name: "", picUrl: nil))
+        #expect(PlaybackSourceResolver.provider(for: track) == .qq)
+    }
+
     @Test func preferredSourceWinsEvenWhenSlower() async {
         let (winner, _) = await UnblockResolver.race([
             StubSource(id: .custom, delay: 0.2) { Self.stream("custom") },

@@ -100,6 +100,10 @@ enum PlaybackSourceResolver {
         var isTrial: Bool { unblock == nil && data?.freeTrialInfo != nil }
     }
 
+    static func provider(for track: Track) -> MusicProvider {
+        track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease
+    }
+
     /// Asks the track's own platform.
     static func official(_ track: Track) async -> Official {
         let settings = SettingsManager.shared
@@ -126,7 +130,8 @@ enum PlaybackSourceResolver {
             #endif
             return Official(data: try await NeteaseAPI.preferredSongURL(
                 id: track.id, quality: settings.preferredPlaybackQuality,
-                alwaysHighest: settings.alwaysHighestAudioQuality))
+                alwaysHighest: settings.alwaysHighestAudioQuality,
+                providerOverride: provider(for: track)))
         } catch {
             return Official(error: error)
         }

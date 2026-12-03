@@ -11,6 +11,7 @@ struct PlaybackQueueSnapshot: Codable, Equatable {
     let shuffled: Bool
     let automaticOrder: Bool
     let isFM: Bool
+    let allowsMixedProviders: Bool
 
     init(_ session: PlaybackSession) {
         accountID = session.accountID
@@ -21,6 +22,7 @@ struct PlaybackQueueSnapshot: Codable, Equatable {
         shuffled = session.shuffled
         automaticOrder = session.automaticOrder
         isFM = session.isFM
+        allowsMixedProviders = session.allowsMixedProviders
     }
 
     func validate() throws {
@@ -34,7 +36,7 @@ struct PlaybackQueueSnapshot: Codable, Equatable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case tracks, queue, orderedQueue, playNext, accountID, source, shuffled, automaticOrder, isFM
+        case tracks, queue, orderedQueue, playNext, accountID, source, shuffled, automaticOrder, isFM, allowsMixedProviders
     }
 
     init(from decoder: Decoder) throws {
@@ -51,6 +53,7 @@ struct PlaybackQueueSnapshot: Codable, Equatable {
         shuffled = try c.decode(Bool.self, forKey: .shuffled)
         automaticOrder = try c.decode(Bool.self, forKey: .automaticOrder)
         isFM = try c.decode(Bool.self, forKey: .isFM)
+        allowsMixedProviders = try c.decodeIfPresent(Bool.self, forKey: .allowsMixedProviders) ?? false
         try validate()
     }
 
@@ -70,6 +73,7 @@ struct PlaybackQueueSnapshot: Codable, Equatable {
         try c.encode(shuffled, forKey: .shuffled)
         try c.encode(automaticOrder, forKey: .automaticOrder)
         try c.encode(isFM, forKey: .isFM)
+        try c.encode(allowsMixedProviders, forKey: .allowsMixedProviders)
     }
 }
 
@@ -106,7 +110,8 @@ struct PlaybackCheckpoint: Codable {
         return PlaybackSession(accountID: queue.accountID, queue: queue.queue, orderedQueue: queue.orderedQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: queue.playNext,
                                source: queue.source, repeatMode: repeatMode, shuffled: queue.shuffled,
-                               automaticOrder: queue.automaticOrder, isFM: queue.isFM, progress: progress)
+                               automaticOrder: queue.automaticOrder, isFM: queue.isFM,
+                               allowsMixedProviders: queue.allowsMixedProviders, progress: progress)
     }
 }
 

@@ -212,7 +212,10 @@ final class QueuePrefetcher {
     /// are left to playback, which knows how to fall back.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
         await PlatformMusicAPI.shared.restore(track)
-        guard let data = try await NeteaseAPI.songURL(ids: [track.id], level: quality).first,
+        guard let data = try await NeteaseAPI.songURL(
+            ids: [track.id], level: quality,
+            providerOverride: PlaybackSourceResolver.provider(for: track)
+        ).first,
               data.freeTrialInfo == nil, let string = data.url,
               let url = track.remotePlaybackURL(string) else { return nil }
         return .init(url: url, servedQuality: data.level, byteCount: Int64(max(data.size, 0)), fileExtension: data.type)

@@ -49,6 +49,32 @@ struct PlaybackStateStorageTests {
         }
     }
 
+    @Test func mixedProviderPermissionSurvivesPlaybackAndQueueCheckpoints() throws {
+        let track = try JSONDecoder().decode(Track.self, from: Data("{\"id\":1}".utf8))
+        let session = PlaybackSession(accountID: nil, queue: [track], orderedQueue: [track],
+                                      currentIndex: 0, currentTrack: track, playNext: [], source: .none,
+                                      repeatMode: "off", shuffled: false, automaticOrder: false,
+                                      isFM: false, allowsMixedProviders: true, progress: 0)
+        let restored = try JSONDecoder().decode(PlaybackSession.self, from: JSONEncoder().encode(session))
+        #expect(restored.allowsMixedProviders)
+
+        let queue = PlaybackQueueSnapshot(session)
+        let restoredQueue = try JSONDecoder().decode(PlaybackQueueSnapshot.self, from: JSONEncoder().encode(queue))
+        #expect(restoredQueue.allowsMixedProviders)
+        let checkpoint = PlaybackCheckpoint(session, queueRevision: UUID())
+        #expect(try checkpoint.session(using: restoredQueue).allowsMixedProviders)
+
+        var oldQueue = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(queue)) as? [String: Any])
+        oldQueue.removeValue(forKey: "allowsMixedProviders")
+        #expect(try JSONDecoder().decode(PlaybackQueueSnapshot.self, from: JSONSerialization.data(withJSONObject: oldQueue))
+            .allowsMixedProviders == false)
+
+        var oldSession = try #require(JSONSerialization.jsonObject(with: JSONEncoder().encode(session)) as? [String: Any])
+        oldSession.removeValue(forKey: "allowsMixedProviders")
+        #expect(try JSONDecoder().decode(PlaybackSession.self, from: JSONSerialization.data(withJSONObject: oldSession))
+            .allowsMixedProviders == false)
+    }
+
     @Test func confirmedQualitySurvivesPausedSessionCheckpoint() throws {
         let track = try JSONDecoder().decode(Track.self, from: Data("{\"id\":1}".utf8))
         let session = PlaybackSession(accountID: nil, queue: [track], orderedQueue: [track],

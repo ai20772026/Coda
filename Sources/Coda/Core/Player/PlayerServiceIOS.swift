@@ -120,6 +120,7 @@ final class PlayerService: ObservableObject {
     }
     private var playbackAccountID: Int?
     @Published private(set) var source: PlaySource = .none
+    private var allowsMixedProviderQueue = false
     private let qishuiContinuation = QishuiQueueContinuation()
     private var qishuiFeedDrained = false
     @Published private var isLoadingQishuiFeed = false
@@ -455,11 +456,11 @@ final class PlayerService: ObservableObject {
     ///   lists that place in the Dock menu's recently played section; callers
     ///   playing an ad-hoc selection (search results, a single track) omit it.
     func play(tracks: [Track], source: PlaySource, startAt track: Track? = nil,
-              context: PlayContext? = nil) {
+              context: PlayContext? = nil, allowsMixedProviders: Bool = false) {
         guard !tracks.isEmpty else { return }
         let provider = MusicProviderContext.shared.current
         let isBilibiliQueue = tracks.allSatisfy { $0.platformSong?.source == .bilibili }
-        guard isBilibiliQueue || tracks.allSatisfy({
+        guard allowsMixedProviders || isBilibiliQueue || tracks.allSatisfy({
             ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue
         }) else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
@@ -469,6 +470,7 @@ final class PlayerService: ObservableObject {
         if let context { recordRecent(context) }
         isFMMode = false
         queue = tracks
+        allowsMixedProviderQueue = allowsMixedProviders
         self.source = source
         playNextList.removeAll()
         let startTrack = track ?? tracks[0]
@@ -707,9 +709,13 @@ final class PlayerService: ObservableObject {
                 let result: SongURLData?
                 if alwaysHighest {
                     result = try await NeteaseAPI.preferredSongURL(id: track.id,
-                        quality: settings.preferredPlaybackQuality, alwaysHighest: true)
+                        quality: settings.preferredPlaybackQuality, alwaysHighest: true,
+                        providerOverride: PlaybackSourceResolver.provider(for: track))
                 } else {
-                    result = try await NeteaseAPI.songURL(ids: [track.id], level: settings.audioQuality.rawValue).first
+                    result = try await NeteaseAPI.songURL(
+                        ids: [track.id], level: settings.audioQuality.rawValue,
+                        providerOverride: PlaybackSourceResolver.provider(for: track)
+                    ).first
                 }
                 guard !Task.isCancelled, generation == resolveGeneration,
                       currentTrack?.id == track.id, scope == offlineAccountScope else { return }
@@ -998,6 +1004,7 @@ final class PlayerService: ObservableObject {
         qishuiFeedDrained = false
         recordRecent(.fm)
         isFMMode = true
+        allowsMixedProviderQueue = false
         shuffleEnabled = false
         repeatMode = .off
         queue = []
@@ -1147,7 +1154,7 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        guard track.platformSong?.source == .bilibili
+        guard allowsMixedProviderQueue || track.platformSong?.source == .bilibili
                 || (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
@@ -2133,7 +2140,8 @@ final class PlayerService: ObservableObject {
         return PlaybackSession(accountID: playbackAccountID, queue: queue, orderedQueue: activeQueue,
                                currentIndex: currentIndex, currentTrack: currentTrack, playNext: playNextList,
                                source: source, repeatMode: repeatMode.rawValue, shuffled: shuffleEnabled,
-                               automaticOrder: false, isFM: isFMMode, progress: progress)
+                               automaticOrder: false, isFM: isFMMode,
+                               allowsMixedProviders: allowsMixedProviderQueue, progress: progress)
     }
 
     func resume(_ session: PlaybackSession) throws {
@@ -2146,6 +2154,7 @@ final class PlayerService: ObservableObject {
     }
 
     private func applyPlaybackSession(_ session: PlaybackSession) {
+        allowsMixedProviderQueue = session.allowsMixedProviders
         // Materialize a Mac AutoMix order on iOS, which has no AutoMix engine.
         queue = session.automaticOrder ? session.orderedQueue : session.queue
         shuffledQueue = session.shuffled ? session.orderedQueue : []
@@ -2189,6 +2198,7 @@ final class PlayerService: ObservableObject {
         suspendForAccountChange()
         qishuiContinuation.reset()
         qishuiFeedDrained = false
+        allowsMixedProviderQueue = false
         queue = []; shuffledQueue = []; playNextList = []
         currentTrack = nil; currentIndex = -1
         recentContexts = []; source = .none; fmUpcoming = []
@@ -2222,7 +2232,7 @@ final class PlayerService: ObservableObject {
                 try session.validate()
                 let isBilibiliQueue = !session.queue.isEmpty
                     && session.queue.allSatisfy { $0.platformSong?.source == .bilibili }
-                guard isBilibiliQueue
+                guard session.allowsMixedProviders || isBilibiliQueue
                         || (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
                     recentContexts = []
                     return

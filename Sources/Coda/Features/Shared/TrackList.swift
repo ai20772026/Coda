@@ -813,6 +813,7 @@ struct TrackListView: View {
     var showsLikeButton = true
     var showsAlbumSubtitle = false
     var columns = 1
+    var allowsMixedProviders = false
     /// Defaults to the shared iPad library style, including horizontal song shelves.
     var showsRowSeparators: Bool? = nil
     var source: PlaySource = .none
@@ -903,7 +904,7 @@ struct TrackListView: View {
             onDeleteFromCloud: onDeleteFromCloud
         ) {
             player.play(tracks: tracks, source: source, startAt: track,
-                        context: context)
+                        context: context, allowsMixedProviders: allowsMixedProviders)
         }
         return VStack(spacing: 0) {
             if let selection {
