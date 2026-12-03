@@ -442,8 +442,11 @@ struct BilibiliView: View {
 
 struct BilibiliQRLoginView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var qr: BilibiliQR?
     @State private var refreshID = UUID()
+    @State private var forceRefresh = true
+    @State private var isWaiting = false
     @State private var status = "正在获取二维码…"
     @State private var error: String?
     var onLogin: () -> Void
@@ -460,7 +463,10 @@ struct BilibiliQRLoginView: View {
                 }
                 Text(status).font(.callout).foregroundStyle(.secondary)
                 if let error { Text(error).font(.caption).foregroundStyle(.red).multilineTextAlignment(.center) }
-                Button("刷新二维码") { refreshID = UUID() }
+                Button("刷新二维码") {
+                    forceRefresh = true
+                    refreshID = UUID()
+                }
                     .buttonStyle(.bordered)
             }
             .padding()
@@ -473,13 +479,24 @@ struct BilibiliQRLoginView: View {
                 }
             }
             .task(id: refreshID) { await startLogin() }
+            .onChange(of: scenePhase) { phase in
+                if phase == .active { resumePolling() }
+            }
         }
     }
 
     private func startLogin() async {
+        isWaiting = true
+        defer { isWaiting = false }
         do {
-            let code = try await BilibiliIOSAPI.shared.qrCode()
-            qr = code
+            if forceRefresh || qr == nil {
+                status = "正在获取二维码…"
+                let newQR = try await BilibiliIOSAPI.shared.qrCode()
+                try Task.checkCancellation()
+                qr = newQR
+                forceRefresh = false
+            }
+            guard let code = qr else { return }
             error = nil
             status = "请使用哔哩哔哩 App 扫码并确认"
             while !Task.isCancelled {
@@ -505,6 +522,12 @@ struct BilibiliQRLoginView: View {
             self.error = error.localizedDescription
             status = "登录失败"
         }
+    }
+
+    private func resumePolling() {
+        guard !isWaiting, qr != nil else { return }
+        forceRefresh = false
+        refreshID = UUID()
     }
 
     private static func qrImage(_ text: String) -> UIImage? {
