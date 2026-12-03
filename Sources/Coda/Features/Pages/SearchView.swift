@@ -194,7 +194,9 @@ final class SearchViewModel: ObservableObject {
                     hasMoreSongs = page.hasMore
                     aggregateErrors = page.errors
                 } else {
-                    let result = try await search(trimmed, type, tab == .songs ? 100 : 50, 0)
+                    let limit = tab == .songs ? 100
+                        : (tab == .playlists && MusicProviderContext.shared.current == .kugou ? 30 : 50)
+                    let result = try await search(trimmed, type, limit, 0)
                     guard !Task.isCancelled, generation == request else { return }
                     switch tab {
                     case .songs:
@@ -209,7 +211,7 @@ final class SearchViewModel: ObservableObject {
                         updateCardPage(tab, count: albums.count, total: result.albumCount, limit: 50)
                     default:
                         playlists = result.playlists ?? []
-                        updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: 50)
+                        updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: limit)
                     }
                 }
             }
@@ -294,7 +296,8 @@ final class SearchViewModel: ObservableObject {
               loadedTabs.contains(activeTab), !isLoading, !loadingCards.contains(kind),
               let page = cardPages[kind], page.hasMore else { return }
         let request = generation
-        let limit = activeTab == .all ? 10 : 50
+        let limit = activeTab == .all ? 10
+            : (kind == .playlists && MusicProviderContext.shared.current == .kugou ? 30 : 50)
         let type: NeteaseAPI.SearchType = kind == .artists ? .artists : kind == .albums ? .albums : .playlists
         loadingCards.insert(kind)
         cardErrors[kind] = nil
@@ -829,10 +832,16 @@ struct SearchView: View {
             }
             .padding(.horizontal, Theme.Layout.contentInset)
         case .playlists:
-            CardGrid {
-                playlistCards(model.playlists)
+            if model.playlists.isEmpty && !model.isLoading {
+                EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
+                    .frame(minHeight: 300)
+            } else {
+                CardGrid {
+                    playlistCards(model.playlists)
+                }
+                .padding(.horizontal, Theme.Layout.contentInset)
+                playlistPageFooter
             }
-            .padding(.horizontal, Theme.Layout.contentInset)
         }
     }
 
@@ -870,11 +879,30 @@ struct SearchView: View {
     }
 
     private func playlistCards(_ items: some Collection<PlaylistSummary>) -> some View {
-        ForEach(Array(items)) { playlist in
+        let playlists = Array(items)
+        ForEach(playlists) { playlist in
             NavigationLink(value: Destination.playlist(playlist.id)) {
                 PlaylistCoverCard(playlist: playlist)
             }
             .buttonStyle(.plain)
+            .onAppear {
+                guard model.tab == .playlists, playlist.id == playlists.last?.id else { return }
+                Task { await model.loadMoreCards(.playlists) }
+            }
+        }
+    }
+
+    private var playlistPageFooter: some View {
+        let page = model.horizontalLoading(for: .playlists)
+        return Group {
+            if page.isLoading {
+                ProgressView().frame(maxWidth: .infinity).padding()
+            } else if page.error != nil {
+                Button("加载更多失败，点击重试") {
+                    Task { await model.loadMoreCards(.playlists) }
+                }
+                .frame(maxWidth: .infinity)
+            }
         }
     }
 }

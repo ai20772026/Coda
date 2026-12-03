@@ -193,6 +193,25 @@ struct SearchRefreshTests {
         #expect(!model.horizontalLoading(for: .albums).hasMore)
     }
 
+    @Test func playlistResultsContinueLoadingInTheFullResultsTab() async throws {
+        let first = try cardPage(Array(1...50), total: 60)
+        let last = try cardPage(Array(51...60), total: 60)
+        var offsets: [Int] = []
+        let model = SearchViewModel(query: "playlists") { _, _, _, offset in
+            offsets.append(offset)
+            return offset == 0 ? first : last
+        }
+        model.tab = .playlists
+
+        await model.load(tab: .playlists)
+        #expect(model.horizontalLoading(for: .playlists).hasMore)
+        await model.loadMoreCards(.playlists)
+
+        #expect(offsets == [0, 50])
+        #expect(model.playlists.map(\.id) == Array(1...60))
+        #expect(!model.horizontalLoading(for: .playlists).hasMore)
+    }
+
     @Test func oldCardPageCannotAppendAfterQueryChanges() async throws {
         let first = try cardPage(Array(1...10), total: 20)
         let fresh = try cardPage([999], total: 1)

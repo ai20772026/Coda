@@ -1,10 +1,14 @@
 import Combine
 import Foundation
+import os
 
 /// Login state and the user's library: profile, liked track IDs, playlists.
 @MainActor
 final class AccountStore: ObservableObject {
     static let shared = AccountStore()
+    #if os(iOS)
+    private static let bilibiliFavoritesLog = Logger(subsystem: "wow.caicai.coda", category: "bilibili-favorites")
+    #endif
 
     @Published private(set) var provider = MusicProviderContext.shared.current
     @Published private(set) var sessionRevision = UUID()
@@ -328,7 +332,9 @@ final class AccountStore: ObservableObject {
             }
             NowPlayingManager.shared.refreshLikeState()
         } catch {
-            ToastCenter.shared.show(error.localizedDescription)
+            Self.bilibiliFavoritesLog.error(
+                "Could not refresh Bilibili favorite status: \(error.localizedDescription, privacy: .public)"
+            )
         }
     }
 
@@ -341,7 +347,7 @@ final class AccountStore: ObservableObject {
         defer { pendingBilibiliLikes.remove(reference.aid) }
         do {
             let folder = try await BilibiliIOSAPI.shared.defaultFavoriteFolder()
-            let liked = try await BilibiliIOSAPI.shared.isFavorited(aid: reference.aid, folderID: folder.id)
+            let liked = bilibiliFavoriteAIDs.contains(reference.aid)
             try await BilibiliIOSAPI.shared.setFavorite(folderID: folder.id, aid: reference.aid, add: !liked)
             if liked {
                 bilibiliFavoriteAIDs.remove(reference.aid)
@@ -351,7 +357,7 @@ final class AccountStore: ObservableObject {
             libraryRevision += 1
             NowPlayingManager.shared.refreshLikeState()
         } catch {
-            ToastCenter.shared.show(error.localizedDescription)
+            ToastCenter.shared.show("哔哩哔哩收藏失败：\(error.localizedDescription)")
         }
     }
     #endif
