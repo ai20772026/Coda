@@ -374,7 +374,7 @@ final class BilibiliIOSAPI {
         guard !hasMore || !(nextOffset?.isEmpty ?? true) else {
             throw BilibiliAPIError.invalidResponse
         }
-        let videos = items.compactMap { item in
+        let videos = items.compactMap { item -> BilibiliVideo? in
             guard let modules = item["modules"] as? [String: Any],
                   let dynamic = modules["module_dynamic"] as? [String: Any],
                   let archive = (dynamic["major"] as? [String: Any])?["archive"] as? [String: Any] else { return nil }
@@ -494,7 +494,7 @@ final class BilibiliIOSAPI {
         }
         let hasMore = rawHasMore != 0
         let medias = data["medias"] as? [[String: Any]] ?? []
-        let videos = medias.compactMap { media in
+        let videos = medias.compactMap { media -> BilibiliVideo? in
             guard let bvid = media["bvid"] as? String, Self.validBVID(bvid),
                   let aid = Self.int64(media["id"]) else { return nil }
             let duration = TimeInterval(Self.int64(media["duration"]) ?? 0)
