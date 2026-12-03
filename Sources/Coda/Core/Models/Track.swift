@@ -196,6 +196,10 @@ extension Array where Element == Track {
 extension Track {
     var musicShareURL: URL? {
         guard let song = platformSong else { return URL(string: "https://music.163.com/#/song?id=\(id)") }
+        if song.source == .bilibili, let reference = song.bilibili {
+            let page = reference.page > 1 ? "?p=\(reference.page)" : ""
+            return URL(string: "https://www.bilibili.com/video/\(reference.bvid)\(page)")
+        }
         if song.source == .qishui, let id = song.qishui?.trackID { return URL(string: "https://music.douyin.com/qishui/share/track?track_id=\(id)") }
         if song.source == .qq, let mid = song.qqMid { return URL(string: "https://y.qq.com/n/ryqq/songDetail/\(mid)") }
         if song.source == .kugou, let hash = song.kugouHash { return URL(string: "https://www.kugou.com/song/#hash=\(hash)") }

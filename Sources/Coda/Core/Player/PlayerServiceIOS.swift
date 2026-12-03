@@ -458,7 +458,10 @@ final class PlayerService: ObservableObject {
               context: PlayContext? = nil) {
         guard !tracks.isEmpty else { return }
         let provider = MusicProviderContext.shared.current
-        guard tracks.allSatisfy({ ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue }) else {
+        let isBilibiliQueue = tracks.allSatisfy { $0.platformSong?.source == .bilibili }
+        guard isBilibiliQueue || tracks.allSatisfy({
+            ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue
+        }) else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
@@ -1144,7 +1147,8 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        guard (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
+        guard track.platformSong?.source == .bilibili
+                || (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
@@ -1410,7 +1414,8 @@ final class PlayerService: ObservableObject {
         resumeAt: TimeInterval = 0
     ) async -> ResolvedURLLoadResult {
         // Skip a CDN host that just failed to connect (see NeteaseCDNHost).
-        let remote = url.isFileURL ? url : NeteaseCDNHost.preferred(for: url)
+        let remote = url.isFileURL || track.platformSong?.source == .bilibili
+            ? url : NeteaseCDNHost.preferred(for: url)
 
         return await installResolvedAsset(
             AVURLAsset(url: remote), for: track, generation: generation,
@@ -1484,7 +1489,8 @@ final class PlayerService: ObservableObject {
         offlinePlaybackLease = offlineLease
         let installationID = engineInstallationID
         let sourceID = currentUnblockSourceID
-        if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial {
+        if let remoteURL, SettingsManager.shared.enableAudioCache, !isTrial,
+           track.platformSong?.source != .bilibili {
             let writer = await StreamingAudioCacheWriter.make(
                 url: remoteURL, track: track,
                 requestedQuality: SettingsManager.shared.alwaysHighestAudioQuality
@@ -1541,8 +1547,11 @@ final class PlayerService: ObservableObject {
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
+        let headers = track.platformSong?.source == .bilibili
+            ? BilibiliIOSAPI.shared.playerHeaders() : [:]
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
-                                       autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8)
+                                       autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
+                                       headers: headers)
         guard generation == resolveGeneration, installationID == engineInstallationID else { return .superseded }
         if loaded {
             itemBecameReady(generation: generation)
@@ -1814,6 +1823,10 @@ final class PlayerService: ObservableObject {
               let current = currentTrack,
               QueuePrefetcher.permits(network: networkState, lowPower: ProcessInfo.processInfo.isLowPowerModeEnabled)
         else { cancelQishuiPrefetch(); queuePrefetcher.update(nil); return }
+        if current.platformSong?.source == .bilibili {
+            queuePrefetcher.update(nil)
+            return
+        }
         if current.platformSong?.source == .qishui {
             queuePrefetcher.update(nil)
             guard let next = nextCandidates().first?.track.platformSong?.qishui?.trackID else {
@@ -2207,7 +2220,13 @@ final class PlayerService: ObservableObject {
         if let session = state.session {
             do {
                 try session.validate()
-                guard (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else { recentContexts = []; return }
+                let isBilibiliQueue = !session.queue.isEmpty
+                    && session.queue.allSatisfy { $0.platformSong?.source == .bilibili }
+                guard isBilibiliQueue
+                        || (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
+                    recentContexts = []
+                    return
+                }
                 session.queue.forEach { PlatformMusicAPI.shared.restore($0) }
                 applyPlaybackSession(session)
                 audioQualityBadgeState = state.audioQualityBadge

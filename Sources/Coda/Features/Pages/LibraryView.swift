@@ -8,7 +8,6 @@ struct LibraryView: View {
     @EnvironmentObject private var account: AccountStore
     @State private var showSettings = false
     #if os(iOS)
-    @State private var showBilibili = false
     @ObservedObject private var bilibiliPlayback = BilibiliPlaybackController.shared
     #endif
     @State private var showNewPlaylist = false
@@ -34,7 +33,7 @@ struct LibraryView: View {
         .textCase(nil)
         #if os(iOS)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if bilibiliPlayback.player != nil {
+            if bilibiliPlayback.hasBilibiliTrack {
                 BilibiliMiniPlayer(playback: bilibiliPlayback)
                     .padding(.horizontal)
                     .padding(.top, 8)
@@ -61,14 +60,6 @@ struct LibraryView: View {
         }
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                #if os(iOS)
-                Button {
-                    showBilibili = true
-                } label: {
-                    Image(systemName: "play.rectangle")
-                }
-                .accessibilityLabel("哔哩哔哩")
-                #endif
                 Button {
                     showSettings = true
                 } label: {
@@ -77,11 +68,6 @@ struct LibraryView: View {
                 .accessibilityLabel("设置")
             }
         }
-        #if os(iOS)
-        .sheet(isPresented: $showBilibili) {
-            BilibiliView()
-        }
-        #endif
         .sheet(isPresented: $showSettings) {
             NavigationStack {
                 SettingsView()

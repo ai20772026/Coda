@@ -731,6 +731,7 @@ enum NeteaseAPI {
     }
 
     static func songAudioQualityOptions(id: Int) async throws -> [AudioQualityOption] {
+        if await PlatformMusicAPI.shared.isBilibiliTrack(id) { return [] }
         if MusicProviderContext.shared.current != .netease {
             return try await PlatformMusicAPI.shared.songAudioQualityOptions(id: id)
         }
@@ -755,6 +756,7 @@ enum NeteaseAPI {
     }
 
     static func songAudioQualities(id: Int) async throws -> [AudioQuality] {
+        if await PlatformMusicAPI.shared.isBilibiliTrack(id) { return [] }
         if MusicProviderContext.shared.current != .netease {
             return try await PlatformMusicAPI.shared.songAudioQualities(id: id)
         }
@@ -771,6 +773,9 @@ enum NeteaseAPI {
                                  using client: NeteaseClient = .shared) async throws -> SongURLData? {
         let context = MusicProviderContext.shared
         let ticket = context.ticket
+        if await PlatformMusicAPI.shared.isBilibiliTrack(id) {
+            return try await PlatformMusicAPI.shared.songURLs(ids: [id], level: quality.rawValue).first
+        }
         if context.current != .netease { return try await PlatformMusicAPI.shared.songURLs(ids: [id], level: quality.rawValue).first }
         guard id > 0 else { throw MusicProviderError.missingTrack }
         let authentication = client.authenticationFingerprint
@@ -827,6 +832,18 @@ enum NeteaseAPI {
     static func songURL(ids: [Int], level: String, using client: NeteaseClient = .shared) async throws -> [SongURLData] {
         let context = MusicProviderContext.shared
         let ticket = context.ticket
+        // Platform tracks already registered in the Coda catalog can be
+        // resolved independently of the currently selected music service.
+        var includesBilibiliTrack = false
+        for id in ids {
+            if await PlatformMusicAPI.shared.isBilibiliTrack(id) {
+                includesBilibiliTrack = true
+                break
+            }
+        }
+        if includesBilibiliTrack {
+            return try await PlatformMusicAPI.shared.songURLs(ids: ids, level: level)
+        }
         if context.current != .netease { return try await PlatformMusicAPI.shared.songURLs(ids: ids, level: level) }
         let idString = "[" + ids.map(String.init).joined(separator: ",") + "]"
         var payload: [String: Any] = ["ids": idString, "level": level, "encodeType": "flac"]

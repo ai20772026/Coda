@@ -396,7 +396,11 @@ struct TrackDownloadActions: View {
     private var job: DownloadJob? { downloads.jobsByTrackID[track.id] }
 
     var body: some View {
-        if account.provider.supportsDownloads && track.platformSong?.kugouCloud == nil { downloadBody }
+        if account.provider.supportsDownloads,
+           track.platformSong?.source != .bilibili,
+           track.platformSong?.kugouCloud == nil {
+            downloadBody
+        }
     }
 
     @ViewBuilder private var downloadBody: some View {

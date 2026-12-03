@@ -31,13 +31,14 @@ enum ProviderAudioQuality: String, CaseIterable, Identifiable {
     }
 }
 
-/// 歌曲来源（网易云 / QQ音乐 / 酷狗音乐）
+/// 曲目来源（音乐平台或哔哩哔哩视频）。
 enum ProviderSongSource: String, Codable, Sendable {
     case netease
     case qq
     case kugou
     case qishui
     case bodian
+    case bilibili
 
     /// 兼容旧版本地收藏：未知或已下线来源统一回退为网易云
     init(from decoder: Decoder) throws {
@@ -54,6 +55,14 @@ struct KugouCloudReference: Hashable, Codable, Sendable {
     let byteCount: Int64
 }
 
+struct BilibiliTrackReference: Hashable, Codable, Sendable {
+    let bvid: String
+    let aid: Int64
+    let cid: Int64
+    let page: Int
+    let partTitle: String
+}
+
 struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     let id: Int
     let name: String
@@ -61,7 +70,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     let album: String
     let coverURL: URL?
     let duration: TimeInterval
-    /// 歌曲来源（网易云 / QQ音乐）
+    /// 曲目来源（音乐平台或哔哩哔哩视频）。
     let source: ProviderSongSource
     /// QQ 音乐 songmid（source == .qq 时用于获取播放地址与歌词）
     let qqMid: String?
@@ -79,6 +88,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
     let kugouQualityHashes: [String: String]?
     let qishui: QishuiTrackReference?
     var bodian: BodianTrackReference? = nil
+    let bilibili: BilibiliTrackReference?
     let kugouCloud: KugouCloudReference?
     /// 付费/VIP 标记（网易云：0 免费、1 VIP、4 付费单曲；QQ：0 免费、非 0 付费）
     let fee: Int
@@ -89,12 +99,13 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         case .qq: return "qq-\(qqMid ?? String(id))"
         case .qishui: return "qishui-\(qishui?.trackID ?? String(id))"
         case .bodian: return "bodian-\(bodian?.musicID ?? String(id))"
+        case .bilibili: return "bilibili-\(bilibili?.bvid ?? String(id))-\(bilibili?.cid ?? 0)"
         case .kugou: return "kugou-\(id)"
         case .netease: return "netease-\(id)"
         }
     }
 
-    init(id: Int, name: String, artists: String, album: String, coverURL: URL?, duration: TimeInterval, source: ProviderSongSource = .netease, qqMid: String? = nil, qqMediaMid: String? = nil, qqAlbumMID: String? = nil, qqArtistReferences: [ProviderArtist]? = nil, kugouHash: String? = nil, kugouAlbumAudioId: String? = nil, kugouMixSongID: String? = nil, kugouAlbumId: String? = nil, kugouQualityHashes: [String: String]? = nil, kugouCloud: KugouCloudReference? = nil, qishui: QishuiTrackReference? = nil, bodian: BodianTrackReference? = nil, fee: Int = 0) {
+    init(id: Int, name: String, artists: String, album: String, coverURL: URL?, duration: TimeInterval, source: ProviderSongSource = .netease, qqMid: String? = nil, qqMediaMid: String? = nil, qqAlbumMID: String? = nil, qqArtistReferences: [ProviderArtist]? = nil, kugouHash: String? = nil, kugouAlbumAudioId: String? = nil, kugouMixSongID: String? = nil, kugouAlbumId: String? = nil, kugouQualityHashes: [String: String]? = nil, kugouCloud: KugouCloudReference? = nil, qishui: QishuiTrackReference? = nil, bodian: BodianTrackReference? = nil, bilibili: BilibiliTrackReference? = nil, fee: Int = 0) {
         self.id = id
         self.name = name
         self.artists = artists
@@ -113,6 +124,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         self.kugouQualityHashes = kugouQualityHashes
         self.qishui = qishui
         self.bodian = bodian
+        self.bilibili = bilibili
         self.kugouCloud = kugouCloud
         self.fee = fee
     }
@@ -149,10 +161,11 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         kugouMixSongID = nil
         kugouAlbumId = nil
         kugouQualityHashes = nil
+        bilibili = nil
         fee = json["fee"] as? Int ?? 0
     }
 
-    private enum CodingKeys: String, CodingKey { case id, name, artists, album, coverURL, duration, source, qqMid, qqMediaMid, qqAlbumMID, qqArtistReferences, kugouHash, kugouAlbumAudioId, kugouMixSongID, kugouAlbumId, kugouQualityHashes, kugouCloud, qishui, bodian, fee }
+    private enum CodingKeys: String, CodingKey { case id, name, artists, album, coverURL, duration, source, qqMid, qqMediaMid, qqAlbumMID, qqArtistReferences, kugouHash, kugouAlbumAudioId, kugouMixSongID, kugouAlbumId, kugouQualityHashes, kugouCloud, qishui, bodian, bilibili, fee }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -174,6 +187,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         kugouQualityHashes = try c.decodeIfPresent([String: String].self, forKey: .kugouQualityHashes)
         qishui = try c.decodeIfPresent(QishuiTrackReference.self, forKey: .qishui)
         bodian = try c.decodeIfPresent(BodianTrackReference.self, forKey: .bodian)
+        bilibili = try c.decodeIfPresent(BilibiliTrackReference.self, forKey: .bilibili)
         kugouCloud = try c.decodeIfPresent(KugouCloudReference.self, forKey: .kugouCloud)
         fee = try c.decodeIfPresent(Int.self, forKey: .fee) ?? 0
     }
@@ -198,6 +212,7 @@ struct ProviderSong: Identifiable, Hashable, Codable, Sendable {
         try c.encodeIfPresent(kugouQualityHashes, forKey: .kugouQualityHashes)
         try c.encodeIfPresent(qishui, forKey: .qishui)
         try c.encodeIfPresent(bodian, forKey: .bodian)
+        try c.encodeIfPresent(bilibili, forKey: .bilibili)
         try c.encodeIfPresent(kugouCloud, forKey: .kugouCloud)
         try c.encode(fee, forKey: .fee)
     }

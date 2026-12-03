@@ -1,6 +1,6 @@
 #if os(iOS)
-import AVFoundation
 import CoreImage.CIFilterBuiltins
+import Combine
 import SwiftUI
 
 private enum BilibiliSection: String, CaseIterable, Identifiable {
@@ -57,6 +57,7 @@ private final class BilibiliViewModel: ObservableObject {
         } catch {
             if requestID == request { errorMessage = error.localizedDescription }
         }
+
     }
 
     func select(_ section: BilibiliSection) {
@@ -73,32 +74,56 @@ private final class BilibiliViewModel: ObservableObject {
 final class BilibiliPlaybackController: ObservableObject {
     static let shared = BilibiliPlaybackController()
 
-    @Published private(set) var player: AVPlayer?
+    @Published private(set) var hasBilibiliTrack = false
     @Published private(set) var videoTitle = ""
     @Published private(set) var partTitle = ""
     @Published private(set) var isPlaying = false
 
-    private init() {}
+    private var subscription: AnyCancellable?
+    private var lastTrackID: Int?
 
-    func play(video: BilibiliVideo, part: BilibiliVideo.Part) async throws {
-        let url = try await BilibiliIOSAPI.shared.audioURL(bvid: video.bvid, cid: part.cid)
-        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-        try AVAudioSession.sharedInstance().setActive(true)
-        let headers = BilibiliIOSAPI.shared.playerHeaders()
-        let asset = AVURLAsset(url: url, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
-        let next = AVPlayer(playerItem: AVPlayerItem(asset: asset))
-        player?.pause()
-        player = next
-        videoTitle = video.title
-        partTitle = part.title
-        isPlaying = true
-        next.play()
+    private init() {
+        let player = PlayerService.shared
+        subscription = Publishers.CombineLatest(player.$currentTrack, player.$isPlaying)
+            .sink { [weak self] track, playing in
+                Task { @MainActor in
+                    let reference = track?.platformSong?.bilibili
+                    let isNewTrack = self?.lastTrackID != track?.id
+                    self?.lastTrackID = track?.id
+                    self?.hasBilibiliTrack = reference != nil
+                    self?.videoTitle = reference == nil ? "" : track?.album.name ?? ""
+                    self?.partTitle = reference?.partTitle ?? ""
+                    self?.isPlaying = reference != nil && playing
+                    if isNewTrack, reference != nil, let trackID = track?.id {
+                        await AccountStore.shared.refreshBilibiliFavoriteStatus(trackID: trackID)
+                    }
+                }
+            }
+    }
+
+    func play(video: BilibiliVideo, part: BilibiliVideo.Part) throws {
+        let tracks = try video.parts.map { try Self.track(video: video, part: $0) }
+        guard let startAt = tracks.first(where: { $0.platformSong?.bilibili?.cid == part.cid }) else {
+            throw BilibiliAPIError.invalidVideo
+        }
+        PlayerService.shared.play(tracks: tracks, source: .none, startAt: startAt)
     }
 
     func toggle() {
-        guard let player else { return }
-        if isPlaying { player.pause() } else { player.play() }
-        isPlaying.toggle()
+        guard hasBilibiliTrack else { return }
+        PlayerService.shared.togglePlayPause()
+    }
+
+    private static func track(video: BilibiliVideo, part: BilibiliVideo.Part) throws -> Track {
+        let reference = BilibiliTrackReference(bvid: part.videoBVID ?? video.bvid, aid: video.aid,
+                                               cid: part.cid, page: part.page, partTitle: part.title)
+        let id = PlatformMusicAPI.identifier(provider: .netease, kind: "bilibili-audio",
+                                             value: "\(reference.bvid):\(reference.cid)")
+        let name = part.title.isEmpty ? video.title : "\(video.title) · \(part.title)"
+        let song = ProviderSong(id: id, name: name, artists: video.uploader, album: video.title,
+                                coverURL: video.coverURL, duration: part.duration, source: .bilibili,
+                                bilibili: reference)
+        return try PlatformMusicAPI.shared.register(song)
     }
 }
 
@@ -106,65 +131,12 @@ struct BilibiliView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = BilibiliViewModel()
     @ObservedObject private var playback = BilibiliPlaybackController.shared
-    @ObservedObject private var syncService = SyncService.shared
     @State private var query = ""
     @State private var selectedVideo: BilibiliVideo?
-    @State private var showLogin = false
-    @State private var loggedIn = BilibiliIOSAPI.shared.isLoggedIn
 
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                if loggedIn {
-                    HStack {
-                        Label("已登录哔哩哔哩", systemImage: "person.crop.circle.badge.checkmark")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Spacer()
-                        Button("退出") {
-                            do {
-                                try BilibiliIOSAPI.shared.logout()
-                                loggedIn = false
-                                model.select(.recommended)
-                                Task { await model.load() }
-                                Task {
-                                    await SyncService.shared.synchronizeNow(publishing: [.bilibiliLogin])
-                                }
-                            } catch {
-                                model.errorMessage = error.localizedDescription
-                            }
-                        }
-                        .font(.caption)
-                    }
-                    .padding(.horizontal)
-                } else {
-                    HStack {
-                        Button("扫码登录哔哩哔哩") { showLogin = true }
-                            .buttonStyle(.bordered)
-                        if syncService.enabled, syncService.connected, !syncService.bilibiliLogins.isEmpty {
-                            Menu("恢复登录") {
-                                ForEach(syncService.bilibiliLogins, id: \.revision) { record in
-                                    if let login = record.payload {
-                                        Button("\(login.nickname) · \(login.accountID)") {
-                                            Task {
-                                                do {
-                                                    try await syncService.importBilibiliLogin(record)
-                                                    loggedIn = true
-                                                    model.select(.favorites)
-                                                    await model.load()
-                                                } catch {
-                                                    model.errorMessage = error.localizedDescription
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                    }
-                }
-
                 Picker("内容", selection: Binding(
                     get: { model.section },
                     set: { model.select($0); Task { await model.load(query: query) } }
@@ -234,10 +206,21 @@ struct BilibiliView: View {
                             }
                         }
                         ForEach(model.videos) { video in
-                            Button { selectedVideo = video } label: {
-                                BilibiliVideoRow(video: video)
+                            HStack(spacing: 8) {
+                                Button { selectedVideo = video } label: {
+                                    BilibiliVideoRow(video: video)
+                                }
+                                .buttonStyle(.plain)
+                                Button {
+                                    Task { await play(video) }
+                                } label: {
+                                    Image(systemName: "play.circle.fill")
+                                        .font(.title2)
+                                        .foregroundStyle(.tint)
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("播放 \(video.title)")
                             }
-                            .buttonStyle(.plain)
                         }
                     }
                     .listStyle(.plain)
@@ -249,7 +232,7 @@ struct BilibiliView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    if playback.player != nil {
+                    if playback.hasBilibiliTrack {
                         BilibiliMiniPlayer(playback: playback)
                             .padding(.horizontal)
                             .padding(.bottom, 8)
@@ -264,17 +247,24 @@ struct BilibiliView: View {
                 }
             }
             .task { await model.load() }
-            .sheet(isPresented: $showLogin) {
-                BilibiliQRLoginView {
-                    loggedIn = BilibiliIOSAPI.shared.isLoggedIn
-                    model.select(.favorites)
-                    Task { await model.load() }
-                    Task { await SyncService.shared.synchronizeNow(publishing: [.bilibiliLogin]) }
-                }
-            }
             .sheet(item: $selectedVideo) { video in
                 BilibiliVideoDetailView(video: video)
             }
+        }
+    }
+
+    private func play(_ video: BilibiliVideo) async {
+        do {
+            let detailed = video.parts.isEmpty
+                ? try await BilibiliIOSAPI.shared.video(bvid: video.bvid)
+                : video
+            guard let part = detailed.parts.first(where: { $0.page == video.requestedPage })
+                    ?? detailed.parts.first else {
+                throw BilibiliAPIError.invalidVideo
+            }
+            try playback.play(video: detailed, part: part)
+        } catch {
+            model.errorMessage = error.localizedDescription
         }
     }
 }
@@ -327,7 +317,7 @@ private struct BilibiliVideoRow: View {
     }
 }
 
-private struct BilibiliQRLoginView: View {
+struct BilibiliQRLoginView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var qr: BilibiliQR?
     @State private var refreshID = UUID()
@@ -338,13 +328,10 @@ private struct BilibiliQRLoginView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 18) {
-                if let qr, let image = Self.qrImage(qr.url.absoluteString) {
-                    Image(uiImage: image)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 216, height: 216)
-                        .padding(14)
-                        .background(.white, in: RoundedRectangle(cornerRadius: 16))
+                if let qr {
+                    LoginQRCodeFrame(image: Self.qrImage(qr.url.absoluteString)) {
+                        EmptyView()
+                    }
                 } else {
                     ProgressView().frame(width: 244, height: 244)
                 }
@@ -442,7 +429,7 @@ private struct BilibiliVideoDetailView: View {
                         Text(video.title).font(.headline)
                         Text(video.uploader).font(.subheadline).foregroundStyle(.secondary)
                         if !video.description.isEmpty { Text(video.description).font(.caption) }
-                        if playback.player != nil {
+                        if playback.hasBilibiliTrack {
                             HStack {
                                 Button {
                                     playback.toggle()
@@ -653,7 +640,7 @@ private struct BilibiliVideoDetailView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            try await playback.play(video: video, part: part)
+            try playback.play(video: video, part: part)
             selectedPart = part
         } catch { self.error = error.localizedDescription }
     }

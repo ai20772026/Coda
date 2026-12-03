@@ -13,6 +13,7 @@ final class AccountStore: ObservableObject {
     @Published var userPlaylists: [PlaylistSummary] = []
     @Published var likedAlbums: [AlbumSummary] = []
     @Published var likedArtists: [ArtistSummary] = []
+    @Published private var bilibiliFavoriteAIDs: Set<Int64> = []
     @Published var isBootstrapped = false
 
     var isLoggedIn: Bool { hasAuthCookie && profile != nil }
@@ -56,6 +57,7 @@ final class AccountStore: ObservableObject {
     private var mutationRevision = 0
     private var pendingLikes = 0
     private var pendingPlatformLikes: [Int: UUID] = [:]
+    private var pendingBilibiliLikes: Set<Int64> = []
     private var profileBinding: String?
     private var bootstrapGeneration = 0
     private var playlistSyncTask: Task<Void, Never>?
@@ -238,10 +240,23 @@ final class AccountStore: ObservableObject {
     }
 
     func isLiked(_ trackID: Int) -> Bool {
-        likedTrackIDs.contains(trackID)
+        if let reference = PlatformMusicAPI.shared.bilibiliReference(trackID) {
+            #if os(iOS)
+            return BilibiliIOSAPI.shared.isLoggedIn && bilibiliFavoriteAIDs.contains(reference.aid)
+            #else
+            return false
+            #endif
+        }
+        return likedTrackIDs.contains(trackID)
     }
 
     func toggleLike(trackID: Int) async {
+        #if os(iOS)
+        if let reference = PlatformMusicAPI.shared.bilibiliReference(trackID) {
+            await toggleBilibiliLike(reference)
+            return
+        }
+        #endif
         guard provider.supportsFavoriteChanges else { return }
         guard isLoggedIn else {
             ToastCenter.shared.show(String(localized: "登录后即可收藏歌曲"))
@@ -278,6 +293,54 @@ final class AccountStore: ObservableObject {
         libraryRevision += 1
         NowPlayingManager.shared.refreshLikeState()
     }
+
+    #if os(iOS)
+    func refreshBilibiliFavoriteStatus(trackID: Int) async {
+        guard BilibiliIOSAPI.shared.isLoggedIn,
+              let reference = PlatformMusicAPI.shared.bilibiliReference(trackID) else { return }
+        do {
+            let folders = try await BilibiliIOSAPI.shared.favoriteFolders()
+            guard let folder = folders.first else {
+                bilibiliFavoriteAIDs.remove(reference.aid)
+                return
+            }
+            if try await BilibiliIOSAPI.shared.isFavorited(aid: reference.aid, folderID: folder.id) {
+                bilibiliFavoriteAIDs.insert(reference.aid)
+            } else {
+                bilibiliFavoriteAIDs.remove(reference.aid)
+            }
+            NowPlayingManager.shared.refreshLikeState()
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+
+    private func toggleBilibiliLike(_ reference: BilibiliTrackReference) async {
+        guard BilibiliIOSAPI.shared.isLoggedIn else {
+            ToastCenter.shared.show("请先在设置中登录哔哩哔哩")
+            return
+        }
+        guard pendingBilibiliLikes.insert(reference.aid).inserted else { return }
+        defer { pendingBilibiliLikes.remove(reference.aid) }
+        do {
+            let folders = try await BilibiliIOSAPI.shared.favoriteFolders()
+            guard let folder = folders.first else {
+                throw BilibiliAPIError.invalidResponse
+            }
+            let liked = try await BilibiliIOSAPI.shared.isFavorited(aid: reference.aid, folderID: folder.id)
+            try await BilibiliIOSAPI.shared.setFavorite(folderID: folder.id, aid: reference.aid, add: !liked)
+            if liked {
+                bilibiliFavoriteAIDs.remove(reference.aid)
+            } else {
+                bilibiliFavoriteAIDs.insert(reference.aid)
+            }
+            libraryRevision += 1
+            NowPlayingManager.shared.refreshLikeState()
+        } catch {
+            ToastCenter.shared.show(error.localizedDescription)
+        }
+    }
+    #endif
 
     /// Revoke by default. A login another device still offers is kept alive
     /// for it; sync still withdraws this device's record after sign-out.

@@ -125,6 +125,14 @@ struct TrackRow: View {
     private var isOffline: Bool { downloadState.isOffline }
     private var isPlayable: Bool { playability == .playable || isOffline }
     private var needsNetwork: Bool { downloadState.needsNetwork }
+    private var canChangeFavorite: Bool {
+        #if os(iOS)
+        if track.platformSong?.source == .bilibili {
+            return BilibiliIOSAPI.shared.isLoggedIn
+        }
+        #endif
+        return account.provider.supportsFavoriteChanges
+    }
     private var showsArtwork: Bool {
         #if os(iOS)
         return true
@@ -371,14 +379,16 @@ struct TrackRow: View {
         HStack(spacing: 8) {
             #if os(macOS)
             // A saved track already keeps the button visible through its own state.
-            TrackDownloadButton(track: track, isVisible: isHovering)
-                // Keep download confirmation and in-flight button state bound
-                // to their original song without replacing the whole row.
-                .id(track.id)
+            if track.platformSong?.source != .bilibili {
+                TrackDownloadButton(track: track, isVisible: isHovering)
+                    .id(track.id)
+            }
             #else
-            TrackDownloadButton(track: track, isVisible: false)
+            if track.platformSong?.source != .bilibili {
+                TrackDownloadButton(track: track, isVisible: false)
+            }
             #endif
-            if showsLikeButton && account.provider.supportsFavoriteChanges {
+            if showsLikeButton && canChangeFavorite {
                 let liked = account.isLiked(track.id)
                 PlayerHeartIcon(liked: liked, size: 18)
                     .frame(width: 24, height: 24)
@@ -476,7 +486,7 @@ struct TrackRow: View {
             Button("歌曲相关内容") { openDestination(.qqBrowse(.songRelated(track.id))) }
         }
         let liked = account.isLiked(track.id)
-        if account.provider.supportsFavoriteChanges {
+        if canChangeFavorite {
         Button(liked ? String(localized: "从「我喜欢」中移除") : String(localized: "添加到「我喜欢」")) {
             Task { await account.toggleLike(trackID: track.id) }
         }

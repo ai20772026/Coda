@@ -219,8 +219,15 @@ final class PlatformMusicAPI {
     }
 
     func song(_ id: Int) throws -> ProviderSong {
-        guard let song = catalog.songs[id], source(song.source) == provider else { throw MusicProviderError.missingTrack }
+        guard let song = catalog.songs[id],
+              song.source == .bilibili || source(song.source) == provider else {
+            throw MusicProviderError.missingTrack
+        }
         return song
+    }
+    func isBilibiliTrack(_ id: Int) -> Bool { catalog.songs[id]?.source == .bilibili }
+    func bilibiliReference(_ id: Int) -> BilibiliTrackReference? {
+        catalog.songs[id]?.bilibili
     }
     func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
@@ -867,6 +874,21 @@ final class PlatformMusicAPI {
         let quality = ProviderAudioQuality(rawValue: level) ?? .hires
         for id in ids {
             let item = try song(id)
+            if item.source == .bilibili {
+                #if os(iOS)
+                guard let reference = item.bilibili else { throw MusicProviderError.missingTrack }
+                let url = try await BilibiliIOSAPI.shared.audioURL(bvid: reference.bvid, cid: reference.cid)
+                try MusicProviderContext.shared.check(ticket)
+                result.append(try Self.decode(SongURLData.self, [
+                    "id": id, "url": url.absoluteString, "br": 0, "size": 0,
+                    "type": "mp4", "level": "exhigh", "fee": 0,
+                    "time": Int(item.duration * 1000), "code": 200,
+                ]))
+                continue
+                #else
+                throw MusicProviderError.unsupported
+                #endif
+            }
             let url: String?
             var actualLevel: String?
             var refusal: Error?

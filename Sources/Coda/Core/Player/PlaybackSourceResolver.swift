@@ -104,6 +104,24 @@ enum PlaybackSourceResolver {
     static func official(_ track: Track) async -> Official {
         let settings = SettingsManager.shared
         do {
+            #if os(iOS)
+            if track.platformSong?.source == .bilibili,
+               let reference = track.platformSong?.bilibili {
+                let url = try await BilibiliIOSAPI.shared.audioURL(bvid: reference.bvid, cid: reference.cid)
+                let data = try PlatformMusicAPI.decode(SongURLData.self, [
+                    "id": track.id,
+                    "url": url.absoluteString,
+                    "br": 0,
+                    "size": 0,
+                    "type": "mp4",
+                    "level": "exhigh",
+                    "fee": 0,
+                    "time": track.durationMS,
+                    "code": 200,
+                ])
+                return Official(data: data, error: nil)
+            }
+            #endif
             return Official(data: try await NeteaseAPI.preferredSongURL(
                 id: track.id, quality: settings.preferredPlaybackQuality,
                 alwaysHighest: settings.alwaysHighestAudioQuality))
@@ -137,7 +155,8 @@ enum PlaybackSourceResolver {
     }
 
     static func platformName(_ track: Track) -> String {
-        (track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease).name
+        if track.platformSong?.source == .bilibili { return "哔哩哔哩" }
+        return (track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease).name
     }
 
     private static func reason(_ official: Official, url: URL?, track: Track) -> String? {

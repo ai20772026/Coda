@@ -77,11 +77,13 @@ struct BilibiliChapter: Identifiable, Hashable {
 }
 
 enum BilibiliAPIError: LocalizedError {
-    case invalidResponse, api(Int, String), invalidVideo, notLoggedIn, noAudio
+    case invalidResponse, invalidLoginResponse(Int), api(Int, String), invalidVideo, notLoggedIn, noAudio
 
     var errorDescription: String? {
         switch self {
         case .invalidResponse: return "哔哩哔哩返回了无法识别的数据"
+        case .invalidLoginResponse(let status):
+            return "哔哩哔哩登录接口返回了非预期响应（HTTP \(status)）；请刷新二维码后重试"
         case .api(let code, let message): return "哔哩哔哩请求失败（\(code)）：\(message)"
         case .invalidVideo: return "请提供有效的哔哩哔哩 BV 号或视频链接"
         case .notLoggedIn: return "请先登录哔哩哔哩账号"
@@ -95,6 +97,7 @@ final class BilibiliIOSAPI {
     static let shared = BilibiliIOSAPI()
 
     private static let apiOrigin = "https://api.bilibili.com"
+    private static let passportOrigin = "https://passport.bilibili.com"
     private static let credentialKey = "bilibili.ios.session.v1"
     private let session: URLSession
     private(set) var cookie: String
@@ -154,25 +157,29 @@ final class BilibiliIOSAPI {
     }
 
     func qrCode() async throws -> BilibiliQR {
-        let result = try await request("/x/passport-login/web/qrcode/generate")
+        let result = try await passportRequest("/x/passport-login/web/qrcode/generate")
         guard let data = result["data"] as? [String: Any],
               let text = data["url"] as? String, let url = URL(string: text),
+              url.scheme == "https", url.host == "passport.bilibili.com",
               let key = data["qrcode_key"] as? String, !key.isEmpty else {
-            throw BilibiliAPIError.invalidResponse
+            throw BilibiliAPIError.invalidLoginResponse(200)
         }
         return BilibiliQR(key: key, url: url)
     }
 
     func pollQR(_ key: String) async throws -> BilibiliQRStatus {
-        let result = try await request("/x/passport-login/web/qrcode/poll", query: [("qrcode_key", key)], allowQRStatus: true)
-        guard let code = result["code"] as? Int else { throw BilibiliAPIError.invalidResponse }
+        let result = try await passportRequest("/x/passport-login/web/qrcode/poll",
+                                               query: [("qrcode_key", key)], allowQRStatus: true)
+        guard let code = Self.int64(result["code"]) else {
+            throw BilibiliAPIError.invalidLoginResponse(200)
+        }
         switch code {
         case 0:
             let headers = (result["_set_cookie"] as? [String]) ?? []
             let received = headers.compactMap { $0.split(separator: ";", maxSplits: 1).first.map(String.init) }
-            guard !received.isEmpty else { throw BilibiliAPIError.invalidResponse }
+            guard !received.isEmpty else { throw BilibiliAPIError.invalidLoginResponse(200) }
             let value = received.joined(separator: "; ")
-            guard Self.hasRequiredSessionCookies(value) else { throw BilibiliAPIError.invalidResponse }
+            guard Self.hasRequiredSessionCookies(value) else { throw BilibiliAPIError.invalidLoginResponse(200) }
             let previousCookie = cookie
             cookie = value
             do {
@@ -196,7 +203,7 @@ final class BilibiliIOSAPI {
         case 86101: return .waiting
         case 86038: return .expired
         default:
-            throw BilibiliAPIError.api(code, result["message"] as? String ?? "二维码登录失败")
+            throw BilibiliAPIError.api(Int(code), result["message"] as? String ?? "二维码登录失败")
         }
     }
 
@@ -323,6 +330,30 @@ final class BilibiliIOSAPI {
                                  coverURL: Self.webURL(media["cover"]), duration: 0,
                                  playCount: Self.int64(media["play"]) ?? 0)
         }
+    }
+
+    func isFavorited(aid: Int64, folderID: Int64) async throws -> Bool {
+        guard isLoggedIn else { throw BilibiliAPIError.notLoggedIn }
+        let result = try await request("/x/v3/fav/resource/has", query: [
+            ("rid", "\(aid)"), ("type", "2"),
+        ])
+        let data = result["data"]
+        let folders: [[String: Any]]?
+        if let list = data as? [[String: Any]] {
+            folders = list
+        } else if let object = data as? [String: Any] {
+            folders = object["list"] as? [[String: Any]]
+        } else {
+            folders = nil
+        }
+        guard let folders else { throw BilibiliAPIError.invalidResponse }
+        guard let folder = folders.first(where: {
+            Self.int64($0["id"] ?? $0["media_id"] ?? $0["mediaId"]) == folderID
+        }) else { return false }
+        guard let state = Self.int64(folder["fav_state"] ?? folder["favState"]) else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        return state > 0
     }
 
     func setFavorite(folderID: Int64, aid: Int64, add: Bool) async throws {
@@ -557,36 +588,42 @@ final class BilibiliIOSAPI {
         return try await perform(request, allowUnauthenticated: allowUnauthenticated, allowQRStatus: allowQRStatus)
     }
 
-    private func request(url: URL) async throws -> [String: Any] {
+    private func passportRequest(_ path: String, query: [(String, String)] = [],
+                                 allowQRStatus: Bool = false) async throws -> [String: Any] {
+        guard var components = URLComponents(string: Self.passportOrigin + path) else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        components.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
+        guard let url = components.url else { throw BilibiliAPIError.invalidResponse }
         var request = URLRequest(url: url)
         Self.setHeaders(&request)
-        if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
-        return try await perform(request)
+        return try await perform(request, allowQRStatus: allowQRStatus)
     }
 
     private func perform(_ request: URLRequest, allowUnauthenticated: Bool = false,
                          allowQRStatus: Bool = false) async throws -> [String: Any] {
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              var json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let code = json["code"] as? Int else { throw BilibiliAPIError.invalidResponse }
+        guard let http = response as? HTTPURLResponse else { throw BilibiliAPIError.invalidResponse }
+        let isPassportResponse = request.url?.host == "passport.bilibili.com"
+        guard (200..<300).contains(http.statusCode) else {
+            if isPassportResponse {
+                throw BilibiliAPIError.invalidLoginResponse(http.statusCode)
+            }
+            throw BilibiliAPIError.invalidResponse
+        }
+        guard var json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let code = Self.int64(json["code"]) else {
+            if isPassportResponse {
+                throw BilibiliAPIError.invalidLoginResponse(http.statusCode)
+            }
+            throw BilibiliAPIError.invalidResponse
+        }
         if allowQRStatus, code != 0, [86090, 86101, 86038].contains(code) { return json }
         if code != 0 && !(allowUnauthenticated && code == -101) {
-            throw BilibiliAPIError.api(code, json["message"] as? String ?? "请求被拒绝")
+            throw BilibiliAPIError.api(Int(code), json["message"] as? String ?? "请求被拒绝")
         }
-        if let http = response as? HTTPURLResponse,
-           let header = http.value(forHTTPHeaderField: "Set-Cookie") {
-            let separator = try NSRegularExpression(pattern: #",\s*(?=[^;,]+=)"#)
-            let range = NSRange(header.startIndex..<header.endIndex, in: header)
-            var pieces: [String] = []
-            var start = header.startIndex
-            for match in separator.matches(in: header, range: range) {
-                guard let split = Range(match.range, in: header) else { continue }
-                pieces.append(String(header[start..<split.lowerBound]))
-                start = split.upperBound
-            }
-            pieces.append(String(header[start...]))
-            json["_set_cookie"] = pieces
+        if let header = http.value(forHTTPHeaderField: "Set-Cookie") {
+            json["_set_cookie"] = Self.splitSetCookieHeader(header)
         }
         return json
     }
@@ -630,7 +667,25 @@ final class BilibiliIOSAPI {
     private static func setHeaders(_ request: inout URLRequest) {
         request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("https://www.bilibili.com/", forHTTPHeaderField: "Referer")
+        request.setValue("https://www.bilibili.com", forHTTPHeaderField: "Origin")
+        request.setValue("zh-CN,zh;q=0.9,en;q=0.8", forHTTPHeaderField: "Accept-Language")
         request.setValue("application/json, text/plain, */*", forHTTPHeaderField: "Accept")
+    }
+
+    private static func splitSetCookieHeader(_ header: String) -> [String] {
+        guard let separator = try? NSRegularExpression(pattern: #",\s*(?=[^;,]+=)"#) else {
+            return [header]
+        }
+        let range = NSRange(header.startIndex..<header.endIndex, in: header)
+        var result: [String] = []
+        var start = header.startIndex
+        for match in separator.matches(in: header, range: range) {
+            guard let split = Range(match.range, in: header) else { continue }
+            result.append(String(header[start..<split.lowerBound]))
+            start = split.upperBound
+        }
+        result.append(String(header[start...]))
+        return result
     }
 
     private static func videoFromSearch(_ item: [String: Any]) -> BilibiliVideo? {
