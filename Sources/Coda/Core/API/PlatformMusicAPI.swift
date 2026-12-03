@@ -229,6 +229,10 @@ final class PlatformMusicAPI {
     func bilibiliReference(_ id: Int) -> BilibiliTrackReference? {
         catalog.songs[id]?.bilibili
     }
+    func playlistProvider(for id: Int) -> MusicProvider? {
+        if let item = catalog.playlists[id] { return source(item.source) }
+        return id > 0 ? .netease : nil
+    }
     func tracks(_ songs: [ProviderSong]) throws -> [Track] { try songs.map(register) }
     func playlist(_ item: ProviderPlaylist, owned: Bool = false, liked: Bool = false, chart: Bool = false) throws -> PlaylistSummary {
         let kind = item.qishui?.radio != nil || item.isQQRadio == true ? "radio" : (chart ? "chart" : "playlist")

@@ -74,24 +74,44 @@ final class SearchViewModel: ObservableObject {
 
         var tracks: [Track] { groups.flatMap(\.tracks) }
     }
+    struct PlaylistSearchPage {
+        let playlists: [PlaylistSummary]
+        let total: Int?
+    }
     typealias AggregateLoader = @MainActor (String, Int, Int) async -> AggregateSongsPage
+    typealias PlaylistLoader = @MainActor (MusicProvider, String, Int, Int) async throws -> PlaylistSearchPage
     @Published private(set) var isLoadingMoreSongs = false
     @Published private(set) var hasMoreSongs = false
     @Published private(set) var songPageError: String?
     @Published private(set) var aggregateErrors: [String] = []
+    @Published private(set) var selectedPlaylistProvider = MusicProviderContext.shared.current
+    @Published private(set) var hasMorePlaylists = false
+    @Published private(set) var isLoadingMorePlaylists = false
+    @Published private(set) var playlistPageError: String?
     private var songOffset = 0
     private var cardPages: [Tab: CardPage] = [:]
+    private struct PlaylistCache {
+        var playlists: [PlaylistSummary]
+        var offset: Int
+        var hasMore: Bool
+    }
+    private var playlistCaches: [MusicProvider: PlaylistCache] = [:]
     @Published private var loadingCards: Set<Tab> = []
     @Published private var cardErrors: [Tab: String] = [:]
     private let search: Loader
     private let aggregateSearch: AggregateLoader?
+    private let playlistSearch: PlaylistLoader
 
     init(query: String,
          search: @escaping Loader = { try await NeteaseAPI.search($0, type: $1, limit: $2, offset: $3) },
-         aggregateSearch: AggregateLoader? = nil) {
+         aggregateSearch: AggregateLoader? = nil,
+         playlistSearch: PlaylistLoader? = nil) {
         self.query = query
         self.search = search
         self.aggregateSearch = aggregateSearch
+        self.playlistSearch = playlistSearch ?? { provider, keyword, limit, offset in
+            try await Self.searchPlaylists(on: provider, keyword: keyword, limit: limit, offset: offset)
+        }
     }
 
     func setQuery(_ newQuery: String) {
@@ -106,6 +126,10 @@ final class SearchViewModel: ObservableObject {
         aggregateErrors = []
         songOffset = 0
         cardPages = [:]
+        playlistCaches = [:]
+        isLoadingMorePlaylists = false
+        hasMorePlaylists = false
+        playlistPageError = nil
         loadingCards = []
         cardErrors = [:]
         loadedTabs.removeAll()
@@ -122,8 +146,15 @@ final class SearchViewModel: ObservableObject {
         guard !trimmed.isEmpty else { return }
         isLoadingMoreSongs = false
         songPageError = nil
+        isLoadingMorePlaylists = false
+        hasMorePlaylists = false
+        playlistPageError = nil
         loadingCards = []
         cardErrors = [:]
+        if tab == .playlists {
+            await loadPlaylists(for: selectedPlaylistProvider, keyword: trimmed)
+            return
+        }
         if let saved = snapshots[tab] {
             generation = UUID(); isLoading = false; errorMessage = nil
             songs = saved.songs; artists = saved.artists
@@ -224,6 +255,129 @@ final class SearchViewModel: ObservableObject {
             guard !Task.isCancelled, generation == request else { return }
             errorMessage = error.localizedDescription
         }
+    }
+
+    func selectPlaylistProvider(_ provider: MusicProvider) {
+        guard provider.supports(.searchPlaylists), provider != selectedPlaylistProvider else { return }
+        selectedPlaylistProvider = provider
+        generation = UUID()
+        isLoading = false
+        isLoadingMorePlaylists = false
+        hasMorePlaylists = false
+        playlistPageError = nil
+        errorMessage = nil
+        playlists = []
+    }
+
+    private func loadPlaylists(for provider: MusicProvider, keyword: String) async {
+        if let cached = playlistCaches[provider] {
+            generation = UUID()
+            isLoading = false
+            errorMessage = nil
+            playlists = cached.playlists
+            hasMorePlaylists = cached.hasMore
+            playlistPageError = nil
+            loadedTabs.insert(.playlists)
+            return
+        }
+
+        let request = UUID()
+        generation = request
+        isLoading = true
+        errorMessage = nil
+        playlists = []
+        hasMorePlaylists = false
+        playlistPageError = nil
+        defer { if generation == request { isLoading = false } }
+        do {
+            let pageSize = 30
+            let page = try await playlistSearch(provider, keyword, pageSize, 0)
+            guard !Task.isCancelled, generation == request, selectedPlaylistProvider == provider,
+                  query.trimmingCharacters(in: .whitespacesAndNewlines) == keyword else { return }
+            let hasMore = page.playlists.count == pageSize
+                && (page.total.map { page.playlists.count < $0 } ?? true)
+            playlistCaches[provider] = PlaylistCache(
+                playlists: page.playlists, offset: page.playlists.count, hasMore: hasMore
+            )
+            playlists = page.playlists
+            hasMorePlaylists = hasMore
+            loadedTabs.insert(.playlists)
+        } catch {
+            guard !Task.isCancelled, generation == request, selectedPlaylistProvider == provider else { return }
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func loadMorePlaylists() async {
+        let provider = selectedPlaylistProvider
+        guard tab == .playlists, loadedTabs.contains(.playlists), hasMorePlaylists,
+              !isLoading, !isLoadingMorePlaylists,
+              let cached = playlistCaches[provider] else { return }
+        let request = generation
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pageSize = 30
+        isLoadingMorePlaylists = true
+        playlistPageError = nil
+        defer { if generation == request { isLoadingMorePlaylists = false } }
+        do {
+            let page = try await playlistSearch(provider, keyword, pageSize, cached.offset)
+            guard !Task.isCancelled, generation == request, tab == .playlists,
+                  selectedPlaylistProvider == provider else { return }
+            let added = Self.appendUnique(page.playlists, to: &playlists)
+            let offset = cached.offset + page.playlists.count
+            let hasMore = added > 0 && page.playlists.count == pageSize
+                && (page.total.map { offset < $0 } ?? true)
+            playlistCaches[provider] = PlaylistCache(playlists: playlists, offset: offset, hasMore: hasMore)
+            hasMorePlaylists = hasMore
+        } catch {
+            guard !Task.isCancelled, generation == request, tab == .playlists,
+                  selectedPlaylistProvider == provider else { return }
+            playlistPageError = error.localizedDescription
+        }
+    }
+
+    private static func searchPlaylists(on provider: MusicProvider, keyword: String,
+                                        limit: Int, offset: Int) async throws -> PlaylistSearchPage {
+        if provider == .netease {
+            let result = try await NeteaseAPI.searchNetease(keyword, type: .playlists, limit: limit, offset: offset)
+            return PlaylistSearchPage(playlists: result.playlists ?? [], total: result.playlistCount)
+        }
+
+        let items: [ProviderPlaylist]
+        let total: Int?
+        switch provider {
+        case .qq:
+            let result = try await QQMusicAPI.shared.catalogSearch(
+                keyword: keyword, type: .playlists, limit: limit, offset: offset
+            )
+            items = result.playlists
+            total = result.total
+        case .kugou:
+            let pageSize = 30
+            items = try await KugouMusicAPI.shared.searchPlaylists(
+                keyword: keyword, page: offset / pageSize + 1, limit: pageSize
+            )
+            total = nil
+        case .qishui:
+            let result = try await QishuiMusicAPI.shared.search(
+                keyword: keyword, type: .playlists, limit: limit, offset: offset
+            )
+            items = result.playlists
+            total = result.total
+        case .bodian:
+            let result = try await BodianMusicAPI.shared.searchPlaylists(
+                keyword: keyword, limit: limit, offset: offset
+            )
+            items = result.playlists
+            total = result.total
+        case .netease:
+            items = []
+            total = nil
+        }
+        return PlaylistSearchPage(
+            playlists: try items.map { try PlatformMusicAPI.shared.playlist($0) },
+            total: total
+        )
     }
 
     private func updateSongPage(_ result: NeteaseAPI.SearchResult, limit: Int) {
@@ -832,15 +986,22 @@ struct SearchView: View {
             }
             .padding(.horizontal, Theme.Layout.contentInset)
         case .playlists:
-            if model.playlists.isEmpty && !model.isLoading {
-                EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
-                    .frame(minHeight: 300)
-            } else {
-                CardGrid {
-                    playlistCards(model.playlists)
+            VStack(spacing: Theme.Spacing.section) {
+                playlistPlatformPicker
+                if model.isLoading {
+                    ProgressView().frame(maxWidth: .infinity).padding()
+                } else if model.playlists.isEmpty {
+                    EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
+                        .frame(minHeight: 300)
+                } else {
+                    CardGrid {
+                        playlistCards(model.playlists) {
+                            Task { await model.loadMorePlaylists() }
+                        }
+                    }
+                    .padding(.horizontal, Theme.Layout.contentInset)
+                    playlistPageFooter
                 }
-                .padding(.horizontal, Theme.Layout.contentInset)
-                playlistPageFooter
             }
         }
     }
@@ -878,28 +1039,65 @@ struct SearchView: View {
         }
     }
 
-    private func playlistCards(_ items: some Collection<PlaylistSummary>) -> some View {
+    private var playlistPlatformPicker: some View {
+        ScrollView(.horizontal) {
+            HStack(spacing: Theme.Spacing.small) {
+                ForEach(MusicProvider.allCases.filter { $0.supports(.searchPlaylists) }) { provider in
+                    Button {
+                        model.selectPlaylistProvider(provider)
+                        Task { await model.load(tab: .playlists) }
+                    } label: {
+                        Text(provider.name)
+                            .font(Theme.Typography.caption.weight(.medium))
+                            .foregroundStyle(model.selectedPlaylistProvider == provider ? .white : .primary)
+                            .padding(.horizontal, Theme.Spacing.control)
+                            .padding(.vertical, Theme.Spacing.tight)
+                            .background(
+                                model.selectedPlaylistProvider == provider
+                                    ? Color.accentColor
+                                    : Color.secondary.opacity(0.12),
+                                in: Capsule()
+                            )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityAddTraits(model.selectedPlaylistProvider == provider ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, Theme.Layout.contentInset)
+        }
+        .scrollIndicators(.hidden)
+        .accessibilityLabel("搜索歌单平台")
+    }
+
+    private func playlistCards(
+        _ items: some Collection<PlaylistSummary>,
+        onLastPlaylistAppear: (() -> Void)? = nil
+    ) -> some View {
         let playlists = Array(items)
         return ForEach(playlists) { playlist in
             NavigationLink(value: Destination.playlist(playlist.id)) {
                 PlaylistCoverCard(playlist: playlist)
             }
             .buttonStyle(.plain)
+            .simultaneousGesture(TapGesture().onEnded {
+                guard let provider = PlatformMusicAPI.shared.playlistProvider(for: playlist.id),
+                      provider != MusicProviderContext.shared.current else { return }
+                MusicProviderContext.shared.activate(provider)
+            })
             .onAppear {
-                guard model.tab == .playlists, playlist.id == playlists.last?.id else { return }
-                Task { await model.loadMoreCards(.playlists) }
+                guard playlist.id == playlists.last?.id else { return }
+                onLastPlaylistAppear?()
             }
         }
     }
 
     private var playlistPageFooter: some View {
-        let page = model.horizontalLoading(for: .playlists)
         return Group {
-            if page.isLoading {
+            if model.isLoadingMorePlaylists {
                 ProgressView().frame(maxWidth: .infinity).padding()
-            } else if page.error != nil {
+            } else if model.playlistPageError != nil {
                 Button("加载更多失败，点击重试") {
-                    Task { await model.loadMoreCards(.playlists) }
+                    Task { await model.loadMorePlaylists() }
                 }
                 .frame(maxWidth: .infinity)
             }

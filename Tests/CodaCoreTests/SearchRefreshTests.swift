@@ -169,6 +169,78 @@ struct SearchRefreshTests {
             ]))
     }
 
+    private func playlistPage(_ ids: [Int], total: Int?) throws -> SearchViewModel.PlaylistSearchPage {
+        let entries = ids.map { ["id": $0, "name": "playlist"] as [String: Any] }
+        let playlists = try JSONDecoder().decode([PlaylistSummary].self,
+            from: JSONSerialization.data(withJSONObject: entries))
+        return .init(playlists: playlists, total: total)
+    }
+
+    @Test func playlistPlatformSearchLoadsAndCachesEachSelection() async throws {
+        var providers: [MusicProvider] = []
+        let model = SearchViewModel(query: "mix", playlistSearch: { provider, _, _, _ in
+            providers.append(provider)
+            return try self.playlistPage([provider == .qq ? 2 : 1], total: 1)
+        })
+
+        model.selectPlaylistProvider(.qq)
+        model.tab = .playlists
+        await model.load(tab: .playlists)
+        #expect(model.playlists.map(\.id) == [2])
+
+        model.selectPlaylistProvider(.netease)
+        await model.load(tab: .playlists)
+        #expect(model.playlists.map(\.id) == [1])
+
+        model.selectPlaylistProvider(.qq)
+        await model.load(tab: .playlists)
+        #expect(model.playlists.map(\.id) == [2])
+        #expect(providers == [.qq, .netease])
+    }
+
+    @Test func selectedPlaylistPlatformPaginatesAndDeduplicates() async throws {
+        let first = try playlistPage(Array(1...30), total: 31)
+        let last = try playlistPage([30, 31], total: 31)
+        var offsets: [Int] = []
+        let model = SearchViewModel(query: "mix", playlistSearch: { _, _, _, offset in
+            offsets.append(offset)
+            return offset == 0 ? first : last
+        })
+        model.selectPlaylistProvider(.qq)
+        model.tab = .playlists
+
+        await model.load(tab: .playlists)
+        #expect(model.hasMorePlaylists)
+        await model.loadMorePlaylists()
+
+        #expect(offsets == [0, 30])
+        #expect(model.playlists.map(\.id) == Array(1...31))
+        #expect(!model.hasMorePlaylists)
+    }
+
+    @Test func failedPlaylistPageCanRetryAtTheSameOffset() async throws {
+        let first = try playlistPage(Array(1...30), total: 31)
+        let last = try playlistPage([31], total: 31)
+        var pageAttempts = 0
+        let model = SearchViewModel(query: "mix", playlistSearch: { _, _, _, offset in
+            if offset == 0 { return first }
+            pageAttempts += 1
+            if pageAttempts == 1 { throw URLError(.notConnectedToInternet) }
+            return last
+        })
+        model.selectPlaylistProvider(.qq)
+        model.tab = .playlists
+
+        await model.load(tab: .playlists)
+        await model.loadMorePlaylists()
+        #expect(model.playlistPageError != nil)
+        await model.loadMorePlaylists()
+
+        #expect(pageAttempts == 2)
+        #expect(model.playlists.map(\.id) == Array(1...31))
+        #expect(model.playlistPageError == nil)
+    }
+
     @Test func allSearchCardShelvesContinueAndCacheTheirPages() async throws {
         let first = try cardPage(Array(1...10), total: 12)
         let last = try cardPage([10, 11, 12], total: 12)
