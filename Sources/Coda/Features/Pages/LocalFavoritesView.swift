@@ -40,7 +40,8 @@ struct LocalFavoritesView: View {
                 }
 
                 if let error = favorites.loadError {
-                    ErrorStateView(message: "本地收藏夹读取失败：\(error)")
+                    ErrorStateView(message: "本地收藏夹读取失败：\(error)",
+                                   retry: { favorites.reload() })
                 }
                 if favorites.tracks.isEmpty {
                     EmptyStateView(icon: "bookmark", title: "本地收藏夹还是空的",

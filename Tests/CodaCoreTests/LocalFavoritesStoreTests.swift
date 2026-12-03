@@ -34,4 +34,19 @@ struct LocalFavoritesStoreTests {
         #expect(!restored.contains(qqTrack))
         #expect(restored.contains(kugouTrack))
     }
+
+    @Test func reloadCanRecoverFromInvalidStoredData() throws {
+        let storageURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("coda-local-favorites-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: storageURL) }
+        try Data("invalid".utf8).write(to: storageURL)
+        let store = LocalFavoritesStore(storageURL: storageURL)
+        #expect(store.loadError != nil)
+
+        try JSONEncoder().encode([track(id: 1, source: .qq)]).write(to: storageURL)
+        store.reload()
+
+        #expect(store.loadError == nil)
+        #expect(store.tracks.count == 1)
+    }
 }

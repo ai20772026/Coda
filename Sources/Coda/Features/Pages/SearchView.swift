@@ -374,7 +374,12 @@ final class SearchViewModel: ObservableObject {
             if provider == .netease {
                 let result = try await NeteaseAPI.searchNetease(keyword, type: .songs, limit: limit, offset: offset)
                 let tracks = result.songs ?? []
-                let hasMore = result.songCount.map { offset + tracks.count < $0 } ?? tracks.count == limit
+                let hasMore: Bool
+                if let total = result.songCount {
+                    hasMore = offset + tracks.count < total
+                } else {
+                    hasMore = tracks.count == limit
+                }
                 return .init(source: provider.name, tracks: tracks, hasMore: hasMore, error: nil)
             }
 
@@ -395,13 +400,21 @@ final class SearchViewModel: ObservableObject {
                     keyword: keyword, type: .songs, limit: limit, offset: offset
                 )
                 songs = result.songs
-                hasMore = result.total.map { offset + songs.count < $0 } ?? songs.count == limit
+                if let total = result.total {
+                    hasMore = offset + songs.count < total
+                } else {
+                    hasMore = songs.count == limit
+                }
             case .bodian:
                 let result = try await BodianMusicAPI.shared.searchSongs(
                     keyword: keyword, limit: limit, offset: offset
                 )
                 songs = result.songs
-                hasMore = result.total.map { offset + songs.count < $0 } ?? songs.count == limit
+                if let total = result.total {
+                    hasMore = offset + songs.count < total
+                } else {
+                    hasMore = songs.count == limit
+                }
             case .netease:
                 return .init(source: provider.name, tracks: [], hasMore: false, error: nil)
             }
@@ -690,7 +703,7 @@ struct SearchView: View {
 
     @ViewBuilder
     private func songResults(_ tracks: [Track]) -> some View {
-        MusicTrackPanel(tracks: tracks, showsLikeButton: true, onLastTrackAppear: requestMoreSongs)
+        MusicTrackPanel(tracks: tracks, onLastTrackAppear: requestMoreSongs, showsLikeButton: true)
     }
 
     @ViewBuilder
@@ -704,13 +717,13 @@ struct SearchView: View {
                         tracks: group.tracks,
                         scrollsHorizontally: horizontal,
                         showsHorizontalPanel: searchSongsShowPanel,
-                        showsLikeButton: true,
                         onLastTrackAppear: !horizontal && group.id == model.songGroups.last?.id
                             ? requestMoreSongs : nil,
                         horizontalLoading: horizontal && group.id == model.songGroups.last?.id
                             ? .init(hasMore: model.hasMoreSongs, isLoading: model.isLoadingMoreSongs,
                                     error: model.songPageError, loadMore: { await model.loadMoreSongs() })
-                            : HorizontalPageLoading()
+                            : HorizontalPageLoading(),
+                        showsLikeButton: true
                     )
                 }
             }
@@ -760,10 +773,10 @@ struct SearchView: View {
                     if model.songGroups.isEmpty {
                         MusicTrackPanel(tracks: model.songs, scrollsHorizontally: true,
                                         showsHorizontalPanel: searchSongsShowPanel,
-                                        showsLikeButton: true,
                                         horizontalLoading: .init(hasMore: model.hasMoreSongs,
                                             isLoading: model.isLoadingMoreSongs, error: model.songPageError,
-                                            loadMore: { await model.loadMoreSongs() }))
+                                            loadMore: { await model.loadMoreSongs() }),
+                                        showsLikeButton: true)
                     } else {
                         aggregateSongGroups(horizontal: true)
                     }

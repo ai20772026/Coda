@@ -12,9 +12,18 @@ final class LocalFavoritesStore: ObservableObject {
 
     init(storageURL: URL = CodaPaths.applicationSupport.appendingPathComponent("local-favorites.json")) {
         self.storageURL = storageURL
-        guard FileManager.default.fileExists(atPath: storageURL.path) else { return }
+        reload()
+    }
+
+    func reload() {
+        guard FileManager.default.fileExists(atPath: storageURL.path) else {
+            tracks = []
+            loadError = nil
+            return
+        }
         do {
             tracks = try JSONDecoder().decode([Track].self, from: Data(contentsOf: storageURL))
+            loadError = nil
         } catch {
             loadError = error.localizedDescription
         }
