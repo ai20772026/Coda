@@ -1,5 +1,6 @@
 #if os(iOS)
 import AVFoundation
+import CryptoKit
 import Foundation
 #if canImport(FoundationXML)
 import FoundationXML
@@ -46,12 +47,32 @@ struct BilibiliFavoriteFolder: Identifiable, Hashable {
     let count: Int
 }
 
+struct BilibiliSubscribedSeason: Identifiable, Hashable {
+    let id: Int64
+    let uploaderID: Int64
+    let title: String
+    let uploader: String
+    let coverURL: URL?
+    let count: Int
+}
+
 struct BilibiliComment: Identifiable, Hashable {
     let id: Int64
+    let rootID: Int64
+    let parentID: Int64
     let author: String
     let message: String
     let likes: Int
     let isLiked: Bool
+    let replyCount: Int
+    var replies: [BilibiliComment] = []
+}
+
+struct BilibiliCommentPage {
+    let items: [BilibiliComment]
+    let nextPage: Int
+    let isEnd: Bool
+    let total: Int64
 }
 
 struct BilibiliDanmaku: Identifiable, Hashable {
@@ -102,6 +123,10 @@ final class BilibiliIOSAPI {
     private let session: URLSession
     private(set) var cookie: String
     private var verifiedLoginCache: (cookie: String, accountID: Int64, nickname: String, verifiedAt: Date)?
+    private var passportCookie = ""
+    private var searchVisitorCookie = ""
+    private var searchSessionCreatedAt: Date?
+    private var wbiSaltCache: (salt: String, fetchedAt: Date)?
 
     private init(configuration: URLSessionConfiguration = .ephemeral) {
         configuration.timeoutIntervalForRequest = 20
@@ -149,6 +174,7 @@ final class BilibiliIOSAPI {
                 throw MusicProviderError.storage(ProviderCredentialDefaults.shared.lastError ?? -1)
             }
             verifiedLoginCache = (importedCookie, expectedAccountID, nickname, Date())
+            wbiSaltCache = nil
         } catch {
             cookie = previousCookie
             throw error
@@ -156,6 +182,7 @@ final class BilibiliIOSAPI {
     }
 
     func qrCode() async throws -> BilibiliQR {
+        passportCookie = ""
         let result = try await passportRequest("/x/passport-login/web/qrcode/generate")
         guard let data = result["data"] as? [String: Any],
               let text = data["url"] as? String, let url = URL(string: text),
@@ -171,7 +198,8 @@ final class BilibiliIOSAPI {
     func pollQR(_ key: String) async throws -> BilibiliQRStatus {
         let result = try await passportRequest("/x/passport-login/web/qrcode/poll",
                                                query: [("qrcode_key", key)], allowQRStatus: true)
-        guard let code = Self.int64(result["code"]) else {
+        let payload = result["data"] as? [String: Any]
+        guard let code = Self.int64(payload?["code"]) ?? Self.int64(result["code"]) else {
             throw BilibiliAPIError.invalidLoginResponse(200)
         }
         switch code {
@@ -194,6 +222,7 @@ final class BilibiliIOSAPI {
                     throw MusicProviderError.storage(ProviderCredentialDefaults.shared.lastError ?? -1)
                 }
                 verifiedLoginCache = (value, accountID, nickname, Date())
+                wbiSaltCache = nil
             } catch {
                 cookie = previousCookie
                 throw error
@@ -203,7 +232,9 @@ final class BilibiliIOSAPI {
         case 86101: return .waiting
         case 86038: return .expired
         default:
-            throw BilibiliAPIError.api(Int(code), result["message"] as? String ?? "二维码登录失败")
+            throw BilibiliAPIError.api(
+                Int(code), payload?["message"] as? String ?? result["message"] as? String ?? "二维码登录失败"
+            )
         }
     }
 
@@ -214,6 +245,7 @@ final class BilibiliIOSAPI {
         }
         cookie = ""
         verifiedLoginCache = nil
+        wbiSaltCache = nil
     }
 
     func search(_ text: String, page: Int = 1, pageSize: Int = 20) async throws -> [BilibiliVideo] {
@@ -222,13 +254,46 @@ final class BilibiliIOSAPI {
             video.requestedPage = parsed.page
             return [video]
         }
+        let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty else { return [] }
+        try await ensureSearchSession()
         let result = try await request("/x/web-interface/search/type", query: [
-            ("search_type", "video"), ("keyword", text), ("page", "\(max(1, page))"),
-            ("page_size", "\(min(50, max(1, pageSize)))"),
-        ])
+            ("search_type", "video"), ("keyword", keyword), ("page", "\(max(1, page))"),
+            ("pagesize", "\(min(50, max(1, pageSize)))"),
+        ], referer: "https://search.bilibili.com/")
         guard let data = result["data"] as? [String: Any],
               let items = data["result"] as? [[String: Any]] else { throw BilibiliAPIError.invalidResponse }
         return items.compactMap(Self.videoFromSearch)
+    }
+
+    func searchSuggestions(_ keyword: String) async throws -> [String] {
+        let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, keyword.count <= 100,
+              Self.videoReference(in: keyword) == nil else { return [] }
+        guard var components = URLComponents(string: "https://s.search.bilibili.com/main/suggest") else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        components.queryItems = [
+            URLQueryItem(name: "term", value: keyword),
+            URLQueryItem(name: "main_ver", value: "v1"),
+            URLQueryItem(name: "func", value: "suggest"),
+            URLQueryItem(name: "suggest_type", value: "accurate"),
+            URLQueryItem(name: "sub_type", value: "tag"),
+            URLQueryItem(name: "tag_num", value: "8"),
+            URLQueryItem(name: "highlight", value: ""),
+        ]
+        guard let url = components.url else { throw BilibiliAPIError.invalidResponse }
+        let result = try await request(url: url, referer: "https://search.bilibili.com/")
+        guard let tags = (result["result"] as? [String: Any])?["tag"] as? [[String: Any]] else {
+            return []
+        }
+        var seen = Set<String>()
+        return tags.compactMap { tag in
+            let value = Self.string(tag["value"] ?? tag["term"])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !value.isEmpty, value.count <= 100, seen.insert(value).inserted else { return nil }
+            return value
+        }.prefix(8).map { $0 }
     }
 
     func video(bvid: String) async throws -> BilibiliVideo {
@@ -256,7 +321,30 @@ final class BilibiliIOSAPI {
         )
     }
 
-    func recommendedVideos() async throws -> [BilibiliVideo] {
+    func recommendedVideos(page: Int = 1) async throws -> [BilibiliVideo] {
+        if isLoggedIn {
+            try await ensureSearchSession()
+            let salt = try await wbiSalt(requireLogin: true)
+            let values = [
+                "version": "1", "feed_version": "V8", "homepage_ver": "1", "ps": "20",
+                "fresh_idx": "\(max(1, page))", "brush": "\(max(1, page))", "fresh_type": "4",
+            ]
+            let query = Self.signedQuery(values, salt: salt)
+            guard let url = URL(string: "\(Self.apiOrigin)/x/web-interface/wbi/index/top/feed/rcmd?\(query)") else {
+                throw BilibiliAPIError.invalidResponse
+            }
+            let result = try await request(url: url)
+            guard let items = (result["data"] as? [String: Any])?["item"] as? [[String: Any]] else {
+                throw BilibiliAPIError.invalidResponse
+            }
+            var seen = Set<String>()
+            return items.compactMap { item in
+                guard item["goto"] as? String == "av", item["is_ad"] as? Bool != true,
+                      let video = Self.videoFromSearch(item), seen.insert(video.bvid).inserted else { return nil }
+                return video
+            }
+        }
+        guard page <= 1 else { return [] }
         let result = try await request("/x/web-interface/index/top/rcmd", query: [("ps", "20")])
         guard let items = (result["data"] as? [String: Any])?["item"] as? [[String: Any]] else {
             throw BilibiliAPIError.invalidResponse
@@ -264,17 +352,35 @@ final class BilibiliIOSAPI {
         return items.compactMap(Self.videoFromSearch)
     }
 
-    func dynamicVideos() async throws -> [BilibiliVideo] {
-        let result = try await request("/x/polymer/web-dynamic/v1/feed/all", query: [("type", "all"), ("page", "1")])
-        guard let items = (result["data"] as? [String: Any])?["items"] as? [[String: Any]] else {
+    func dynamicVideos(offset: String? = nil) async throws -> (videos: [BilibiliVideo], nextOffset: String?, hasMore: Bool) {
+        try await ensureSearchSession()
+        var query = [("type", "all")]
+        if let offset, !offset.isEmpty { query.append(("offset", offset)) }
+        let result = try await request("/x/polymer/web-dynamic/v1/feed/all", query: query)
+        guard let data = result["data"] as? [String: Any],
+              let items = data["items"] as? [[String: Any]],
+              let rawHasMore = Self.int64(data["has_more"]) else {
             throw BilibiliAPIError.invalidResponse
         }
-        return items.compactMap { item in
+        let hasMore = rawHasMore != 0
+        let nextOffset: String?
+        if let value = data["offset"] as? String {
+            nextOffset = value
+        } else if let value = data["offset"] as? NSNumber {
+            nextOffset = value.stringValue
+        } else {
+            nextOffset = nil
+        }
+        guard !hasMore || !(nextOffset?.isEmpty ?? true) else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let videos = items.compactMap { item in
             guard let modules = item["modules"] as? [String: Any],
                   let dynamic = modules["module_dynamic"] as? [String: Any],
                   let archive = (dynamic["major"] as? [String: Any])?["archive"] as? [String: Any] else { return nil }
             return Self.videoFromDynamic(archive, author: modules["module_author"] as? [String: Any])
         }
+        return (videos, hasMore ? nextOffset : nil, hasMore)
     }
 
     func favoriteFolders() async throws -> [BilibiliFavoriteFolder] {
@@ -294,6 +400,60 @@ final class BilibiliIOSAPI {
         }
     }
 
+    func subscribedSeasons(page: Int = 1) async throws -> (seasons: [BilibiliSubscribedSeason], hasMore: Bool) {
+        guard let profile = try await verifiedLogin() else { throw BilibiliAPIError.notLoggedIn }
+        let result = try await request("/x/v3/fav/folder/collected/list", query: [
+            ("up_mid", "\(profile.accountID)"), ("pn", "\(max(1, page))"),
+            ("ps", "20"), ("platform", "web"),
+        ])
+        guard let data = result["data"] as? [String: Any],
+              let rawHasMore = Self.int64(data["has_more"]) else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let hasMore = rawHasMore != 0
+        let rows = data["list"] as? [[String: Any]] ?? []
+        let seasons = rows.compactMap { row -> BilibiliSubscribedSeason? in
+            guard Self.int64(row["type"]) == 21,
+                  let id = Self.int64(row["id"]), id > 0 else { return nil }
+            let upper = row["upper"] as? [String: Any]
+            guard let uploaderID = Self.int64(upper?["mid"] ?? row["mid"]), uploaderID > 0 else {
+                return nil
+            }
+            return BilibiliSubscribedSeason(
+                id: id,
+                uploaderID: uploaderID,
+                title: Self.string(row["title"]),
+                uploader: Self.string(upper?["name"]),
+                coverURL: Self.webURL(row["cover"]),
+                count: Int(Self.int64(row["media_count"]) ?? 0)
+            )
+        }
+        return (seasons, hasMore)
+    }
+
+    func seasonVideos(uploaderID: Int64, seasonID: Int64, page: Int = 1) async throws -> (videos: [BilibiliVideo], hasMore: Bool) {
+        let pageNumber = max(1, page)
+        let pageSize = 20
+        let result = try await request("/x/polymer/web-space/seasons_archives_list", query: [
+            ("mid", "\(uploaderID)"), ("season_id", "\(seasonID)"),
+            ("page_num", "\(pageNumber)"), ("page_size", "\(pageSize)"),
+            ("sort_reverse", "false"),
+        ])
+        guard let data = result["data"] as? [String: Any],
+              let archives = data["archives"] as? [[String: Any]],
+              let total = Self.int64((data["page"] as? [String: Any])?["total"]) else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let videos = archives.compactMap { archive -> BilibiliVideo? in
+            var item = archive
+            item["pic"] = archive["cover"] ?? archive["pic"]
+            item["description"] = archive["description"] ?? archive["desc"]
+            item["author"] = archive["author"] ?? archive["name"]
+            return Self.videoFromSearch(item)
+        }
+        return (videos, Int64(pageNumber) * Int64(pageSize) < total)
+    }
+
     func defaultFavoriteFolder() async throws -> BilibiliFavoriteFolder {
         let folders = try await favoriteFolders()
         guard let first = folders.first else { throw BilibiliAPIError.invalidResponse }
@@ -311,7 +471,7 @@ final class BilibiliIOSAPI {
             throw BilibiliAPIError.api(-1, "收藏夹名称须为 1 到 20 个字符")
         }
         let result = try await postForm("/x/v3/fav/folder/add", fields: [
-            ("title", trimmed), ("intro", ""), ("privacy", "0"),
+            ("title", trimmed), ("intro", ""), ("privacy", "1"),
             ("cover", ""), ("csrf", try csrfToken()),
         ])
         guard let data = result["data"] as? [String: Any],
@@ -321,16 +481,20 @@ final class BilibiliIOSAPI {
         return BilibiliFavoriteFolder(id: id, title: trimmed, count: 0)
     }
 
-    func favoriteVideos(folderID: Int64, page: Int = 1) async throws -> [BilibiliVideo] {
+    func favoriteVideos(folderID: Int64, page: Int = 1) async throws -> (videos: [BilibiliVideo], hasMore: Bool) {
         guard isLoggedIn else { throw BilibiliAPIError.notLoggedIn }
         let result = try await request("/x/v3/fav/resource/list", query: [
             ("media_id", "\(folderID)"), ("pn", "\(max(1, page))"), ("ps", "20"),
             ("order", "mtime"), ("type", "0"),
         ])
-        guard let medias = (result["data"] as? [String: Any])?["medias"] as? [[String: Any]] else {
+        guard let data = result["data"] as? [String: Any],
+              data["medias"] != nil,
+              let rawHasMore = Self.int64(data["has_more"]) else {
             throw BilibiliAPIError.invalidResponse
         }
-        return medias.compactMap { media in
+        let hasMore = rawHasMore != 0
+        let medias = data["medias"] as? [[String: Any]] ?? []
+        let videos = medias.compactMap { media in
             guard let bvid = media["bvid"] as? String, Self.validBVID(bvid),
                   let aid = Self.int64(media["id"]) else { return nil }
             let duration = TimeInterval(Self.int64(media["duration"]) ?? 0)
@@ -343,6 +507,7 @@ final class BilibiliIOSAPI {
                                  coverURL: Self.webURL(media["cover"]), duration: duration,
                                  playCount: Self.int64(media["play"]) ?? 0, parts: parts)
         }
+        return (videos, hasMore)
     }
 
     func isFavorited(aid: Int64, folderID: Int64) async throws -> Bool {
@@ -386,14 +551,24 @@ final class BilibiliIOSAPI {
         guard let data = result["data"] as? [String: Any] else { throw BilibiliAPIError.invalidResponse }
         if Self.int64(data["is_preview"]) == 1 { throw BilibiliAPIError.previewOnly }
 
-        if let audio = (data["dash"] as? [String: Any])?["audio"] as? [[String: Any]] {
-            for item in audio.sorted(by: {
+        let dash = data["dash"] as? [String: Any]
+        var audio = dash?["audio"] as? [[String: Any]] ?? []
+        if let flacAudio = (dash?["flac"] as? [String: Any])?["audio"] as? [String: Any] {
+            audio.append(flacAudio)
+        }
+        let compatibleAudio = audio
+            .filter { Self.string($0["codecs"]).lowercased().hasPrefix("mp4a") }
+            .sorted(by: {
                 (Self.int64($0["bandwidth"]) ?? 0) > (Self.int64($1["bandwidth"]) ?? 0)
-            }) {
-                if let text = (item["baseUrl"] as? String) ?? (item["base_url"] as? String),
-                   let stream = URL(string: text), stream.scheme?.lowercased() == "https" {
-                    return stream
-                }
+            })
+        for item in compatibleAudio {
+            let backups = (item["backupUrl"] as? [String] ?? []) + (item["backup_url"] as? [String] ?? [])
+            let urls = [(item["baseUrl"] as? String), (item["base_url"] as? String)]
+                .compactMap { $0 } + backups
+            for text in urls {
+                guard let stream = URL(string: text), stream.scheme?.lowercased() == "https",
+                      stream.user == nil, stream.password == nil else { continue }
+                return stream
             }
         }
 
@@ -418,22 +593,52 @@ final class BilibiliIOSAPI {
         throw BilibiliAPIError.noAudio
     }
 
-    func comments(aid: Int64, page: Int = 1) async throws -> [BilibiliComment] {
+    func comments(aid: Int64, page: Int = 1) async throws -> BilibiliCommentPage {
+        let requestedPage = max(1, page)
         let result = try await request("/x/v2/reply", query: [
-            ("type", "1"), ("oid", "\(aid)"), ("pn", "\(max(1, page))"), ("sort", "2"),
+            ("type", "1"), ("oid", "\(aid)"), ("pn", "\(requestedPage)"), ("sort", "2"),
         ])
-        guard let replies = (result["data"] as? [String: Any])?["replies"] as? [[String: Any]] else {
-            return []
+        guard let data = result["data"] as? [String: Any] else {
+            throw BilibiliAPIError.invalidResponse
         }
-        return replies.compactMap { reply in
-            guard let id = Self.int64(reply["rpid"]),
-                  let member = reply["member"] as? [String: Any],
-                  let content = reply["content"] as? [String: Any] else { return nil }
-            return BilibiliComment(id: id, author: Self.string(member["uname"]),
-                                   message: Self.string(content["message"]),
-                                   likes: Int(Self.int64(reply["like"]) ?? 0),
-                                   isLiked: (Self.int64(reply["up_action"]) ?? Self.int64(reply["action"]) ?? 0) > 0)
+        var candidates = requestedPage == 1 ? (data["top_replies"] as? [[String: Any]] ?? []) : []
+        if requestedPage == 1, let upperTop = (data["upper"] as? [String: Any])?["top"] as? [String: Any] {
+            candidates.append(upperTop)
         }
+        candidates.append(contentsOf: data["replies"] as? [[String: Any]] ?? [])
+        var seen = Set<Int64>()
+        let items = candidates.compactMap(Self.commentFromReply).filter { seen.insert($0.id).inserted }
+        let pageInfo = data["page"] as? [String: Any] ?? [:]
+        let pageNumber = max(Int(Self.int64(pageInfo["num"]) ?? Int64(requestedPage)), requestedPage)
+        let pageSize = max(Self.int64(pageInfo["size"]) ?? 20, 20)
+        let count = Self.int64(pageInfo["count"]) ?? 0
+        let total = max(count, Self.int64(pageInfo["acount"]) ?? 0)
+        return BilibiliCommentPage(
+            items: items,
+            nextPage: pageNumber + 1,
+            isEnd: Int64(pageNumber) * pageSize >= count,
+            total: total
+        )
+    }
+
+    func commentReplies(aid: Int64, rootID: Int64, page: Int = 1) async throws -> BilibiliCommentPage {
+        let requestedPage = max(1, page)
+        let result = try await request("/x/v2/reply/reply", query: [
+            ("type", "1"), ("oid", "\(aid)"), ("root", "\(rootID)"),
+            ("pn", "\(requestedPage)"), ("ps", "20"),
+        ])
+        guard let data = result["data"] as? [String: Any] else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let items = (data["replies"] as? [[String: Any]] ?? []).compactMap(Self.commentFromReply)
+        let pageInfo = data["page"] as? [String: Any] ?? [:]
+        let pageNumber = max(Int(Self.int64(pageInfo["num"]) ?? Int64(requestedPage)), requestedPage)
+        let pageSize = Self.int64(pageInfo["size"]) ?? 20
+        let total = Self.int64(pageInfo["count"]) ?? 0
+        let isEnd = pageSize > 0 && (total > 0 || items.isEmpty)
+            ? Int64(pageNumber) * pageSize >= total
+            : items.count < 20
+        return BilibiliCommentPage(items: items, nextPage: pageNumber + 1, isEnd: isEnd, total: total)
     }
 
     func likeComment(aid: Int64, replyID: Int64, liked: Bool) async throws {
@@ -444,26 +649,38 @@ final class BilibiliIOSAPI {
         ])
     }
 
-    func sendComment(aid: Int64, message: String, replyTo: Int64? = nil) async throws {
+    func sendComment(aid: Int64, message: String, root: Int64? = nil, parent: Int64? = nil) async throws {
         let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 1000 else {
             throw BilibiliAPIError.api(-1, "评论须为 1 到 1000 个字符")
         }
         let csrf = try csrfToken()
-        _ = try await postForm("/x/v2/reply/add", fields: [
+        var fields: [(String, String)] = [
             ("type", "1"), ("oid", "\(aid)"), ("message", trimmed),
-            ("root", "\(replyTo ?? 0)"), ("parent", "\(replyTo ?? 0)"),
             ("plat", "1"), ("csrf", csrf),
-        ])
+        ]
+        if let root { fields.append(("root", "\(root)")) }
+        if let parent { fields.append(("parent", "\(parent)")) }
+        _ = try await postForm("/x/v2/reply/add", fields: fields)
     }
 
     func chaptersAndSubtitles(bvid: String, cid: Int64) async throws -> (chapters: [BilibiliChapter], subtitles: [(String, String)]) {
-        let result = try await request("/x/player/v2", query: [("bvid", bvid), ("cid", "\(cid)")])
+        try await ensureSearchSession()
+        let salt = try await wbiSalt(requireLogin: false)
+        let query = Self.signedQuery(["bvid": bvid, "cid": "\(cid)"], salt: salt)
+        guard let url = URL(string: "\(Self.apiOrigin)/x/player/wbi/v2?\(query)") else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let result = try await request(url: url)
         guard let data = result["data"] as? [String: Any] else { throw BilibiliAPIError.invalidResponse }
-        let chapters = (data["chapter"] as? [[String: Any]] ?? []).compactMap { item -> BilibiliChapter? in
-            guard let start = item["start_time"],
-                  let time = Double(String(describing: start)) else { return nil }
-            return BilibiliChapter(start: time, title: Self.string(item["title"]))
+        let chapterRows = (data["view_points"] as? [[String: Any]])
+            ?? (data["chapter"] as? [[String: Any]] ?? [])
+        let chapters = chapterRows.compactMap { item -> BilibiliChapter? in
+            let rawStart = item["from"] ?? item["start_time"]
+            guard let rawStart, let time = Double(String(describing: rawStart)) else { return nil }
+            let title = Self.string(item["content"] ?? item["title"])
+            guard !title.isEmpty else { return nil }
+            return BilibiliChapter(start: time, title: title)
         }
         let subtitles = ((data["subtitle"] as? [String: Any])?["subtitles"] as? [[String: Any]] ?? []).compactMap { item -> (String, String)? in
             guard let language = item["lan_doc"] as? String,
@@ -475,8 +692,11 @@ final class BilibiliIOSAPI {
     }
 
     func subtitleLines(url: String) async throws -> [BilibiliSubtitleLine] {
-        guard let address = URL(string: url), address.scheme == "https",
-              ["aisubtitle.hdslb.com", "i0.hdslb.com", "i2.hdslb.com", "subtitle.hdslb.com"].contains(address.host ?? "") else {
+        guard let address = URL(string: url), address.scheme?.lowercased() == "https",
+              address.user == nil, address.password == nil, address.port == nil,
+              let host = address.host?.lowercased(),
+              host == "hdslb.com" || host.hasSuffix(".hdslb.com")
+                || host == "bilibili.com" || host.hasSuffix(".bilibili.com") else {
             throw BilibiliAPIError.invalidResponse
         }
         var request = URLRequest(url: address)
@@ -526,7 +746,9 @@ final class BilibiliIOSAPI {
         request.httpMethod = "POST"
         request.httpBody = Self.form(fields).data(using: .utf8)
         request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        if let cookieHeader = requestCookieHeader() {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         Self.setHeaders(&request)
         return try await decode(request)
     }
@@ -551,7 +773,7 @@ final class BilibiliIOSAPI {
 
     func playerHeaders() -> [String: String] {
         var headers = ["User-Agent": Self.userAgent, "Referer": "https://www.bilibili.com/"]
-        if !cookie.isEmpty { headers["Cookie"] = cookie }
+        if let cookieHeader = requestCookieHeader() { headers["Cookie"] = cookieHeader }
         return headers
     }
 
@@ -585,13 +807,22 @@ final class BilibiliIOSAPI {
     }
 
     private func request(_ path: String, query: [(String, String)] = [], allowUnauthenticated: Bool = false,
-                         allowQRStatus: Bool = false) async throws -> [String: Any] {
+                         allowQRStatus: Bool = false, referer: String? = nil) async throws -> [String: Any] {
         guard var components = URLComponents(string: Self.apiOrigin + path) else { throw BilibiliAPIError.invalidResponse }
         components.queryItems = query.map { URLQueryItem(name: $0.0, value: $0.1) }
         guard let url = components.url else { throw BilibiliAPIError.invalidResponse }
+        return try await request(url: url, allowUnauthenticated: allowUnauthenticated,
+                                 allowQRStatus: allowQRStatus, referer: referer)
+    }
+
+    private func request(url: URL, allowUnauthenticated: Bool = false, allowQRStatus: Bool = false,
+                         referer: String? = nil) async throws -> [String: Any] {
         var request = URLRequest(url: url)
         Self.setHeaders(&request)
-        if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        if let referer { request.setValue(referer, forHTTPHeaderField: "Referer") }
+        if let cookieHeader = requestCookieHeader() {
+            request.setValue(cookieHeader, forHTTPHeaderField: "Cookie")
+        }
         return try await perform(request, allowUnauthenticated: allowUnauthenticated, allowQRStatus: allowQRStatus)
     }
 
@@ -604,7 +835,15 @@ final class BilibiliIOSAPI {
         guard let url = components.url else { throw BilibiliAPIError.invalidResponse }
         var request = URLRequest(url: url)
         Self.setHeaders(&request)
-        return try await perform(request, allowQRStatus: allowQRStatus)
+        if !passportCookie.isEmpty { request.setValue(passportCookie, forHTTPHeaderField: "Cookie") }
+        let result = try await perform(request, allowQRStatus: allowQRStatus)
+        let received = (result["_set_cookie"] as? [String] ?? []).compactMap {
+            $0.split(separator: ";", maxSplits: 1).first.map(String.init)
+        }
+        if !received.isEmpty {
+            passportCookie = Self.mergeCookies(passportCookie, received.joined(separator: "; "))
+        }
+        return result
     }
 
     private func perform(_ request: URLRequest, allowUnauthenticated: Bool = false,
@@ -625,13 +864,98 @@ final class BilibiliIOSAPI {
             }
             throw BilibiliAPIError.invalidResponse
         }
+        let cookies = Self.setCookieHeaders(from: http)
+        if !cookies.isEmpty { json["_set_cookie"] = cookies }
         if allowQRStatus, code != 0, [86090, 86101, 86038].contains(code) { return json }
         if code != 0 && !(allowUnauthenticated && code == -101) {
             throw BilibiliAPIError.api(Int(code), json["message"] as? String ?? "请求被拒绝")
         }
-        let cookies = Self.setCookieHeaders(from: http)
-        if !cookies.isEmpty { json["_set_cookie"] = cookies }
         return json
+    }
+
+    private func ensureSearchSession() async throws {
+        if let searchSessionCreatedAt, Date().timeIntervalSince(searchSessionCreatedAt) < 600 {
+            return
+        }
+        guard let url = URL(string: "https://www.bilibili.com/") else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        var request = URLRequest(url: url)
+        Self.setHeaders(&request)
+        request.setValue("text/html", forHTTPHeaderField: "Accept")
+        if !cookie.isEmpty { request.setValue(cookie, forHTTPHeaderField: "Cookie") }
+        let (_, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let values = Self.setCookieHeaders(from: http).compactMap {
+            $0.split(separator: ";", maxSplits: 1).first.map(String.init)
+        }.filter { value in
+            guard let name = value.split(separator: "=", maxSplits: 1).first else { return false }
+            return ["buvid3", "buvid4", "buvid_fp", "buvid_fp_plain", "b_nut"]
+                .contains(String(name))
+        }
+        if !values.isEmpty { searchVisitorCookie = Self.mergeCookies(searchVisitorCookie, values.joined(separator: "; ")) }
+        searchSessionCreatedAt = Date()
+    }
+
+    private func requestCookieHeader() -> String? {
+        let merged = Self.mergeCookies(searchVisitorCookie, cookie)
+        return merged.isEmpty ? nil : merged
+    }
+
+    private func wbiSalt(requireLogin: Bool) async throws -> String {
+        if let cached = wbiSaltCache, Date().timeIntervalSince(cached.fetchedAt) < 600 {
+            if requireLogin {
+                guard try await verifiedLogin() != nil else {
+                    throw BilibiliAPIError.notLoggedIn
+                }
+            }
+            return cached.salt
+        }
+        let nav = try await request("/x/web-interface/nav", allowUnauthenticated: true)
+        guard let data = nav["data"] as? [String: Any],
+              !requireLogin || data["isLogin"] as? Bool == true,
+              let images = data["wbi_img"] as? [String: Any] else {
+            throw requireLogin ? BilibiliAPIError.notLoggedIn : BilibiliAPIError.invalidResponse
+        }
+        let keys = ["img_url", "sub_url"].compactMap { images[$0] as? String }.map { text in
+            URL(string: text)?.lastPathComponent.split(separator: ".").first.map(String.init) ?? ""
+        }.joined()
+        guard keys.utf8.count == 64 else { throw BilibiliAPIError.invalidResponse }
+        let mixin: [Int] = [
+            46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+            27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+            37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+            22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+        ]
+        let bytes = Array(keys.utf8)
+        let salt = String(decoding: mixin.prefix(32).map { bytes[$0] }, as: UTF8.self)
+        wbiSaltCache = (salt, Date())
+        return salt
+    }
+
+    private static func signedQuery(_ values: [String: String], salt: String) -> String {
+        var fields = values
+        fields["wts"] = "\(Int(Date().timeIntervalSince1970))"
+        let query = fields.keys.sorted().map { "\($0)=\(rfc3986(fields[$0] ?? ""))" }
+            .joined(separator: "&")
+        let digest = Insecure.MD5.hash(data: Data((query + salt).utf8))
+            .map { String(format: "%02x", $0) }.joined()
+        return query + "&w_rid=" + digest
+    }
+
+    private static func mergeCookies(_ first: String, _ second: String) -> String {
+        var values: [String: String] = [:]
+        for pair in (first + ";" + second).split(separator: ";") {
+            guard let separator = pair.firstIndex(of: "=") else { continue }
+            let name = String(pair[..<separator]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let value = String(pair[pair.index(after: separator)...])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty { values[name] = value }
+        }
+        return values.keys.sorted().compactMap { key in values[key].map { "\(key)=\($0)" } }
+            .joined(separator: "; ")
     }
 
     private func decode(_ request: URLRequest) async throws -> [String: Any] {
@@ -703,6 +1027,26 @@ final class BilibiliIOSAPI {
             }
         }
         return cookies
+    }
+
+    private static func commentFromReply(_ reply: [String: Any]) -> BilibiliComment? {
+        guard let id = int64(reply["rpid"]),
+              let member = reply["member"] as? [String: Any],
+              let content = reply["content"] as? [String: Any] else { return nil }
+        let parentID = int64(reply["parent"]) ?? 0
+        let rawRootID = int64(reply["root"]) ?? 0
+        let children = (reply["replies"] as? [[String: Any]] ?? []).compactMap(commentFromReply)
+        return BilibiliComment(
+            id: id,
+            rootID: rawRootID == 0 ? id : rawRootID,
+            parentID: parentID,
+            author: string(member["uname"]),
+            message: string(content["message"]),
+            likes: Int(int64(reply["like"]) ?? 0),
+            isLiked: (int64(reply["action"]) ?? int64(reply["up_action"]) ?? 0) > 0,
+            replyCount: Int(int64(reply["rcount"]) ?? 0),
+            replies: children
+        )
     }
 
     private static func videoFromSearch(_ item: [String: Any]) -> BilibiliVideo? {

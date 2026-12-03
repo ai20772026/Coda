@@ -22,61 +22,165 @@ private struct BilibiliVideoTrackEntry: Identifiable {
 private final class BilibiliViewModel: ObservableObject {
     @Published var entries: [BilibiliVideoTrackEntry] = []
     @Published var folders: [BilibiliFavoriteFolder] = []
+    @Published var subscribedSeasons: [BilibiliSubscribedSeason] = []
+    @Published var suggestions: [String] = []
+    @Published var suggestionError: String?
     @Published var errorMessage: String?
     @Published var isLoading = false
+    @Published var hasMorePages = false
     @Published var section: BilibiliSection = .recommended
     @Published var folderID: Int64?
+    @Published var selectedSeason: BilibiliSubscribedSeason?
     private let api = BilibiliIOSAPI.shared
     private var requestID = UUID()
+    private var suggestionRequestID = UUID()
+    private var nextPage = 1
+    private var dynamicOffset: String?
+    private var loadedQuery = ""
     var videos: [BilibiliVideo] { entries.map(\.video) }
 
-    func load(query: String = "") async {
+    func load(query: String = "", append: Bool = false) async {
+        guard !isLoading, (!append || hasMorePages) else { return }
+        if append, section == .search, query != loadedQuery { return }
         let request = UUID()
         requestID = request
         isLoading = true
         errorMessage = nil
         defer { if requestID == request { isLoading = false } }
         do {
+            let page = append ? nextPage : 1
             let nextVideos: [BilibiliVideo]
+            var serverHasMore: Bool?
+            var nextDynamicOffset: String?
             switch section {
             case .recommended:
-                nextVideos = try await api.recommendedVideos()
+                nextVideos = try await api.recommendedVideos(page: page)
             case .dynamic:
-                nextVideos = try await api.dynamicVideos()
+                let dynamicPage = try await api.dynamicVideos(offset: append ? dynamicOffset : nil)
+                nextVideos = dynamicPage.videos
+                serverHasMore = dynamicPage.hasMore
+                nextDynamicOffset = dynamicPage.nextOffset
             case .favorites:
                 if let folderID {
-                    nextVideos = try await api.favoriteVideos(folderID: folderID)
+                    let favoritePage = try await api.favoriteVideos(folderID: folderID, page: page)
+                    nextVideos = favoritePage.videos
+                    serverHasMore = favoritePage.hasMore
+                } else if let selectedSeason {
+                    let seasonPage = try await api.seasonVideos(
+                        uploaderID: selectedSeason.uploaderID, seasonID: selectedSeason.id, page: page
+                    )
+                    nextVideos = seasonPage.videos
+                    serverHasMore = seasonPage.hasMore
                 } else {
-                    let nextFolders = try await api.favoriteFolders()
+                    let nextFolders: [BilibiliFavoriteFolder]
+                    if append { nextFolders = folders }
+                    else { nextFolders = try await api.favoriteFolders() }
+                    let seasonPage = try await api.subscribedSeasons(page: page)
                     guard requestID == request else { return }
                     folders = nextFolders
+                    if append {
+                        var existing = Set(subscribedSeasons.map(\.id))
+                        subscribedSeasons.append(contentsOf: seasonPage.seasons.filter {
+                            existing.insert($0.id).inserted
+                        })
+                    } else {
+                        subscribedSeasons = seasonPage.seasons
+                    }
                     nextVideos = []
+                    serverHasMore = seasonPage.hasMore
                 }
             case .search:
                 guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                     entries = []
+                    hasMorePages = false
+                    nextPage = 1
                     return
                 }
-                nextVideos = try await api.search(query)
+                suggestions = []
+                suggestionError = nil
+                if !append { loadedQuery = query }
+                nextVideos = try await api.search(query, page: page)
             }
             let nextEntries = try nextVideos.map {
                 BilibiliVideoTrackEntry(video: $0, track: try BilibiliPlaybackController.previewTrack($0))
             }
             guard requestID == request else { return }
-            entries = nextEntries
+            if section == .dynamic { dynamicOffset = nextDynamicOffset }
+            if append {
+                var existing = Set(entries.map(\.id))
+                entries.append(contentsOf: nextEntries.filter { existing.insert($0.id).inserted })
+            } else {
+                entries = nextEntries
+            }
+            if section == .dynamic || section == .search || section == .favorites || section == .recommended {
+                hasMorePages = serverHasMore ?? (nextVideos.count >= 20)
+                nextPage = page + 1
+            } else {
+                hasMorePages = false
+            }
         } catch {
             if requestID == request { errorMessage = error.localizedDescription }
         }
 
     }
 
+    func loadSuggestions(_ query: String) async {
+        let request = UUID()
+        suggestionRequestID = request
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard section == .search, !trimmed.isEmpty else {
+            suggestions = []
+            suggestionError = nil
+            return
+        }
+        do {
+            let values = try await api.searchSuggestions(trimmed)
+            guard suggestionRequestID == request else { return }
+            suggestions = values
+            suggestionError = nil
+        } catch {
+            if suggestionRequestID == request {
+                suggestions = []
+                suggestionError = error.localizedDescription
+            }
+        }
+    }
+
+    func selectFavoriteFolder(_ id: Int64?) {
+        requestID = UUID()
+        isLoading = false
+        folderID = id
+        selectedSeason = nil
+        entries = []
+        nextPage = 1
+        hasMorePages = false
+    }
+
+    func selectSeason(_ season: BilibiliSubscribedSeason?) {
+        requestID = UUID()
+        isLoading = false
+        folderID = nil
+        selectedSeason = season
+        entries = []
+        nextPage = 1
+        hasMorePages = false
+    }
+
     func select(_ section: BilibiliSection) {
         requestID = UUID()
+        suggestionRequestID = UUID()
         isLoading = false
         self.section = section
         folderID = nil
+        selectedSeason = nil
         entries = []
         folders = []
+        subscribedSeasons = []
+        suggestions = []
+        suggestionError = nil
+        nextPage = 1
+        dynamicOffset = nil
+        hasMorePages = false
     }
 }
 
@@ -164,12 +268,24 @@ struct BilibiliView: View {
                 if let folderID = model.folderID {
                     HStack {
                         Button("返回收藏夹") {
-                            model.folderID = nil
+                            model.selectFavoriteFolder(nil)
                             Task { await model.load() }
                         }
                         Spacer()
                         Text(model.folders.first(where: { $0.id == folderID })?.title ?? "")
                             .foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal)
+                }
+                if let season = model.selectedSeason {
+                    HStack {
+                        Button("返回收藏夹") {
+                            model.selectSeason(nil)
+                            Task { await model.load() }
+                        }
+                        Spacer()
+                        Text(season.title).foregroundStyle(.secondary)
                     }
                     .font(.caption)
                     .padding(.horizontal)
@@ -186,10 +302,10 @@ struct BilibiliView: View {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
-                        if model.section == .favorites && model.folderID == nil {
+                        if model.section == .favorites && model.folderID == nil && model.selectedSeason == nil {
                             ForEach(model.folders) { folder in
                                 Button {
-                                    model.folderID = folder.id
+                                    model.selectFavoriteFolder(folder.id)
                                     Task { await model.load() }
                                 } label: {
                                     Label {
@@ -204,18 +320,79 @@ struct BilibiliView: View {
                                     }
                                 }
                             }
+                            if !model.subscribedSeasons.isEmpty {
+                                Section("已收藏合集") {
+                                    ForEach(model.subscribedSeasons) { season in
+                                        Button {
+                                            model.selectSeason(season)
+                                            Task { await model.load() }
+                                        } label: {
+                                            Label {
+                                                HStack {
+                                                    VStack(alignment: .leading) {
+                                                        Text(season.title)
+                                                        if !season.uploader.isEmpty {
+                                                            Text(season.uploader)
+                                                                .font(.caption)
+                                                                .foregroundStyle(.secondary)
+                                                        }
+                                                    }
+                                                    Spacer()
+                                                    Text("\(season.count)")
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            } icon: {
+                                                Image(systemName: "rectangle.stack")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if model.hasMorePages && !model.isLoading {
+                                Button("加载更多合集") { Task { await model.load(append: true) } }
+                            }
+                        }
+                        if model.section == .search
+                            && (!model.suggestions.isEmpty || model.suggestionError != nil) {
+                            Section("搜索建议") {
+                                ForEach(model.suggestions, id: \.self) { suggestion in
+                                    Button(suggestion) {
+                                        query = suggestion
+                                        model.suggestions = []
+                                        Task { await model.load(query: suggestion) }
+                                    }
+                                }
+                                if let error = model.suggestionError {
+                                    Text("建议暂不可用：\(error)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
                         }
                         ForEach(model.entries.indices, id: \.self) { index in
                             let entry = model.entries[index]
                             TrackRow(track: entry.track, index: index + 1,
                                      onOpenDetails: { selectedVideo = entry.video },
                                      onPlay: { Task { await play(entry.video) } })
+                                .onAppear {
+                                    if index == model.entries.count - 1 {
+                                        Task { await model.load(query: query, append: true) }
+                                    }
+                                }
+                        }
+                        if model.hasMorePages && model.entries.isEmpty
+                            && !(model.section == .favorites && model.folderID == nil
+                                && model.selectedSeason == nil) {
+                            Button("加载更多") { Task { await model.load(query: query, append: true) } }
                         }
                     }
                     .listStyle(.plain)
                     .refreshable { await model.load(query: query) }
                     .overlay {
-                        if model.videos.isEmpty && (model.folders.isEmpty || model.folderID != nil)
+                        if model.videos.isEmpty
+                            && (model.section != .favorites || model.folderID != nil
+                                || model.selectedSeason != nil
+                                || (model.folders.isEmpty && model.subscribedSeasons.isEmpty))
                             && !model.isLoading && model.errorMessage == nil {
                             Label("暂无内容", systemImage: "play.rectangle")
                                 .foregroundStyle(.secondary)
@@ -236,6 +413,12 @@ struct BilibiliView: View {
                 }
             }
             .task { await model.load() }
+            .task(id: query) {
+                guard model.section == .search else { return }
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+                await model.loadSuggestions(query)
+            }
             .sheet(item: $selectedVideo) { video in
                 BilibiliVideoDetailView(video: video)
             }
@@ -349,6 +532,10 @@ private struct BilibiliVideoDetailView: View {
     @State private var commentsPage = 0
     @State private var hasMoreComments = false
     @State private var commentsLoaded = false
+    @State private var repliesByRoot: [Int64: [BilibiliComment]] = [:]
+    @State private var replyPages: [Int64: Int] = [:]
+    @State private var hasMoreRepliesByRoot: [Int64: Bool] = [:]
+    @State private var expandedReplyRoots: Set<Int64> = []
     @State private var likedCommentIDs: Set<Int64> = []
     @State private var commentDraft = ""
     @State private var replyTargetID: Int64?
@@ -484,6 +671,35 @@ private struct BilibiliVideoDetailView: View {
                                 } else {
                                     Text("赞 \(item.likes)").font(.caption2).foregroundStyle(.secondary)
                                 }
+                                if item.replyCount > 0 {
+                                    Button(expandedReplyRoots.contains(item.id)
+                                           ? "收起回复" : "查看 \(item.replyCount) 条回复") {
+                                        if expandedReplyRoots.contains(item.id) {
+                                            expandedReplyRoots.remove(item.id)
+                                        } else {
+                                            expandedReplyRoots.insert(item.id)
+                                            if repliesByRoot[item.id] == nil {
+                                                Task { await loadReplies(for: item) }
+                                            }
+                                        }
+                                    }
+                                    .font(.caption2)
+                                    .buttonStyle(.borderless)
+                                }
+                                if expandedReplyRoots.contains(item.id) {
+                                    ForEach(repliesByRoot[item.id] ?? item.replies) { reply in
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(reply.author).font(.caption2.weight(.semibold))
+                                            Text(reply.message).font(.caption)
+                                        }
+                                        .padding(.leading, 14)
+                                    }
+                                    if hasMoreRepliesByRoot[item.id] == true {
+                                        Button("加载更多回复") { Task { await loadReplies(for: item) } }
+                                            .font(.caption2)
+                                            .buttonStyle(.borderless)
+                                    }
+                                }
                             }
                         }
                         if hasMoreComments {
@@ -582,19 +798,38 @@ private struct BilibiliVideoDetailView: View {
         let nextPage = append ? commentsPage + 1 : 1
         do {
             let page = try await BilibiliIOSAPI.shared.comments(aid: video.aid, page: nextPage)
-            let pageLikedIDs = Set(page.filter(\.isLiked).map(\.id))
+            let pageLikedIDs = Set(page.items.filter(\.isLiked).map(\.id))
             if append {
-                comments.append(contentsOf: page)
+                let existing = Set(comments.map(\.id))
+                comments.append(contentsOf: page.items.filter { !existing.contains($0.id) })
                 likedCommentIDs.formUnion(pageLikedIDs)
             } else {
-                comments = page
+                comments = page.items
                 likedCommentIDs = pageLikedIDs
+                repliesByRoot = [:]
+                replyPages = [:]
+                hasMoreRepliesByRoot = [:]
+                expandedReplyRoots = []
             }
-            commentsPage = nextPage
-            hasMoreComments = page.count >= 20
+            commentsPage = page.nextPage - 1
+            hasMoreComments = !page.isEnd
             commentsLoaded = true
         }
         catch { self.error = error.localizedDescription }
+    }
+
+    private func loadReplies(for comment: BilibiliComment) async {
+        let nextPage = (replyPages[comment.id] ?? 0) + 1
+        do {
+            let page = try await BilibiliIOSAPI.shared.commentReplies(
+                aid: video.aid, rootID: comment.id, page: nextPage
+            )
+            let existing = repliesByRoot[comment.id] ?? comment.replies
+            let seen = Set(existing.map(\.id))
+            repliesByRoot[comment.id] = existing + page.items.filter { !seen.contains($0.id) }
+            replyPages[comment.id] = page.nextPage - 1
+            hasMoreRepliesByRoot[comment.id] = !page.isEnd
+        } catch { self.error = error.localizedDescription }
     }
 
     private func toggleCommentLike(_ comment: BilibiliComment) async {
@@ -608,7 +843,9 @@ private struct BilibiliVideoDetailView: View {
     private func sendComment(replyTo: Int64? = nil) async {
         do {
             let message = replyTo == nil ? commentDraft : replyDraft
-            try await BilibiliIOSAPI.shared.sendComment(aid: video.aid, message: message, replyTo: replyTo)
+            try await BilibiliIOSAPI.shared.sendComment(
+                aid: video.aid, message: message, root: replyTo, parent: replyTo
+            )
             if replyTo == nil {
                 commentDraft = ""
             } else {
