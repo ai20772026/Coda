@@ -304,16 +304,16 @@ struct AddToPlaylistContent: View {
                 await account.refreshLibrary()
             }
         }
+    }
 
-        private func toggleLocalFavorite() {
-            let wasSaved = localFavorites.contains(track)
-            do {
-                try localFavorites.toggle(track)
-                ToastCenter.shared.show(wasSaved ? "已从本地收藏夹移除" : "已添加到本地收藏夹")
-                onClose()
-            } catch {
-                ToastCenter.shared.show("本地收藏失败：\(error.localizedDescription)")
-            }
+    private func toggleLocalFavorite() {
+        let wasSaved = localFavorites.contains(track)
+        do {
+            try localFavorites.toggle(track)
+            ToastCenter.shared.show(wasSaved ? "已从本地收藏夹移除" : "已添加到本地收藏夹")
+            onClose()
+        } catch {
+            ToastCenter.shared.show("本地收藏失败：\(error.localizedDescription)")
         }
     }
 }
