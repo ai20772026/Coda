@@ -38,12 +38,14 @@ final class SearchViewModel: ObservableObject {
 
     private struct Snapshot {
         let songs: [Track]
+        let songGroups: [SearchSongGroup]
         let artists: [ArtistSummary]
         let albums: [AlbumSummary]
         let playlists: [PlaylistSummary]
         let songOffset: Int
         let hasMoreSongs: Bool
         let cardPages: [Tab: CardPage]
+        let aggregateErrors: [String]
     }
     private var snapshots: [Tab: Snapshot] = [:]
     private var generation = UUID()
@@ -51,6 +53,7 @@ final class SearchViewModel: ObservableObject {
     var query: String
     @Published var tab: Tab = .all
     @Published var songs: [Track] = []
+    @Published private(set) var songGroups: [SearchSongGroup] = []
     @Published var artists: [ArtistSummary] = []
     @Published var albums: [AlbumSummary] = []
     @Published var playlists: [PlaylistSummary] = []
@@ -58,18 +61,37 @@ final class SearchViewModel: ObservableObject {
     @Published var loadedTabs: Set<Tab> = []
 
     typealias Loader = (String, NeteaseAPI.SearchType, Int, Int) async throws -> NeteaseAPI.SearchResult
+    struct SearchSongGroup: Identifiable {
+        let source: String
+        let tracks: [Track]
+        var id: String { source }
+    }
+    struct AggregateSongsPage {
+        let groups: [SearchSongGroup]
+        let nextOffset: Int
+        let hasMore: Bool
+        let errors: [String]
+
+        var tracks: [Track] { groups.flatMap(\.tracks) }
+    }
+    typealias AggregateLoader = @MainActor (String, Int, Int) async -> AggregateSongsPage
     @Published private(set) var isLoadingMoreSongs = false
     @Published private(set) var hasMoreSongs = false
     @Published private(set) var songPageError: String?
+    @Published private(set) var aggregateErrors: [String] = []
     private var songOffset = 0
     private var cardPages: [Tab: CardPage] = [:]
     @Published private var loadingCards: Set<Tab> = []
     @Published private var cardErrors: [Tab: String] = [:]
     private let search: Loader
+    private let aggregateSearch: AggregateLoader?
 
-    init(query: String, search: @escaping Loader = { try await NeteaseAPI.search($0, type: $1, limit: $2, offset: $3) }) {
+    init(query: String,
+         search: @escaping Loader = { try await NeteaseAPI.search($0, type: $1, limit: $2, offset: $3) },
+         aggregateSearch: AggregateLoader? = nil) {
         self.query = query
         self.search = search
+        self.aggregateSearch = aggregateSearch
     }
 
     func setQuery(_ newQuery: String) {
@@ -81,6 +103,7 @@ final class SearchViewModel: ObservableObject {
         isLoadingMoreSongs = false
         hasMoreSongs = false
         songPageError = nil
+        aggregateErrors = []
         songOffset = 0
         cardPages = [:]
         loadingCards = []
@@ -88,6 +111,7 @@ final class SearchViewModel: ObservableObject {
         loadedTabs.removeAll()
         snapshots = [:]
         songs = []
+        songGroups = []
         artists = []
         albums = []
         playlists = []
@@ -103,9 +127,11 @@ final class SearchViewModel: ObservableObject {
         if let saved = snapshots[tab] {
             generation = UUID(); isLoading = false; errorMessage = nil
             songs = saved.songs; artists = saved.artists
+            songGroups = saved.songGroups
             albums = saved.albums; playlists = saved.playlists
             songOffset = saved.songOffset; hasMoreSongs = saved.hasMoreSongs
             cardPages = saved.cardPages
+            aggregateErrors = saved.aggregateErrors
             return
         }
         let request = UUID()
@@ -116,18 +142,41 @@ final class SearchViewModel: ObservableObject {
         do {
             switch tab {
             case .all:
-                async let songsTask = searchSupported(trimmed, .songs, 28, 0)
-                async let artistsTask = searchSupported(trimmed, .artists, 10, 0)
-                async let albumsTask = searchSupported(trimmed, .albums, 10, 0)
-                async let playlistsTask = searchSupported(trimmed, .playlists, 10, 0)
-                let result = try await (songsTask, artistsTask, albumsTask, playlistsTask)
-                guard !Task.isCancelled, generation == request, query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
-                updateSongPage(result.0, limit: 28)
-                updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)
-                updateCardPage(.albums, count: result.2.albums?.count ?? 0, total: result.2.albumCount, limit: 10)
-                updateCardPage(.playlists, count: result.3.playlists?.count ?? 0, total: result.3.playlistCount, limit: 10)
-                songs = result.0.songs ?? []; artists = result.1.artists ?? []
-                albums = result.2.albums ?? []; playlists = result.3.playlists ?? []
+                if let aggregateSearch {
+                    async let songsTask = aggregateSearch(trimmed, 6, 0)
+                    async let artistsTask = searchSupported(trimmed, .artists, 10, 0)
+                    async let albumsTask = searchSupported(trimmed, .albums, 10, 0)
+                    async let playlistsTask = searchSupported(trimmed, .playlists, 10, 0)
+                    let result = try await (songsTask, artistsTask, albumsTask, playlistsTask)
+                    guard !Task.isCancelled, generation == request,
+                          query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+                    songOffset = result.0.nextOffset
+                    hasMoreSongs = result.0.hasMore
+                    aggregateErrors = result.0.errors
+                    songGroups = result.0.groups
+                    updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)
+                    updateCardPage(.albums, count: result.2.albums?.count ?? 0, total: result.2.albumCount, limit: 10)
+                    updateCardPage(.playlists, count: result.3.playlists?.count ?? 0, total: result.3.playlistCount, limit: 10)
+                    songs = result.0.tracks
+                    artists = result.1.artists ?? []
+                    albums = result.2.albums ?? []
+                    playlists = result.3.playlists ?? []
+                } else {
+                    async let songsTask = searchSupported(trimmed, .songs, 28, 0)
+                    async let artistsTask = searchSupported(trimmed, .artists, 10, 0)
+                    async let albumsTask = searchSupported(trimmed, .albums, 10, 0)
+                    async let playlistsTask = searchSupported(trimmed, .playlists, 10, 0)
+                    let result = try await (songsTask, artistsTask, albumsTask, playlistsTask)
+                    guard !Task.isCancelled, generation == request,
+                          query.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed else { return }
+                    updateSongPage(result.0, limit: 28)
+                    updateCardPage(.artists, count: result.1.artists?.count ?? 0, total: result.1.artistCount, limit: 10)
+                    updateCardPage(.albums, count: result.2.albums?.count ?? 0, total: result.2.albumCount, limit: 10)
+                    updateCardPage(.playlists, count: result.3.playlists?.count ?? 0, total: result.3.playlistCount, limit: 10)
+                    songs = result.0.songs ?? []; artists = result.1.artists ?? []
+                    songGroups = []
+                    albums = result.2.albums ?? []; playlists = result.3.playlists ?? []
+                }
             default:
                 let type: NeteaseAPI.SearchType
                 switch tab {
@@ -136,24 +185,38 @@ final class SearchViewModel: ObservableObject {
                 case .albums: type = .albums
                 default: type = .playlists
                 }
-                let result = try await search(trimmed, type, tab == .songs ? 100 : 50, 0)
-                guard !Task.isCancelled, generation == request else { return }
-                switch tab {
-                case .songs:
-                    songs = result.songs ?? []
-                    updateSongPage(result, limit: 100)
-                case .artists:
-                    artists = result.artists ?? []
-                    updateCardPage(tab, count: artists.count, total: result.artistCount, limit: 50)
-                case .albums:
-                    albums = result.albums ?? []
-                    updateCardPage(tab, count: albums.count, total: result.albumCount, limit: 50)
-                default:
-                    playlists = result.playlists ?? []
-                    updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: 50)
+                if tab == .songs, let aggregateSearch {
+                    let page = await aggregateSearch(trimmed, 20, 0)
+                    guard !Task.isCancelled, generation == request else { return }
+                    songs = page.tracks
+                    songGroups = page.groups
+                    songOffset = page.nextOffset
+                    hasMoreSongs = page.hasMore
+                    aggregateErrors = page.errors
+                } else {
+                    let result = try await search(trimmed, type, tab == .songs ? 100 : 50, 0)
+                    guard !Task.isCancelled, generation == request else { return }
+                    switch tab {
+                    case .songs:
+                        songs = result.songs ?? []
+                        songGroups = []
+                        updateSongPage(result, limit: 100)
+                    case .artists:
+                        artists = result.artists ?? []
+                        updateCardPage(tab, count: artists.count, total: result.artistCount, limit: 50)
+                    case .albums:
+                        albums = result.albums ?? []
+                        updateCardPage(tab, count: albums.count, total: result.albumCount, limit: 50)
+                    default:
+                        playlists = result.playlists ?? []
+                        updateCardPage(tab, count: playlists.count, total: result.playlistCount, limit: 50)
+                    }
                 }
             }
-            snapshots[tab] = Snapshot(songs: songs, artists: artists, albums: albums, playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
+            snapshots[tab] = Snapshot(songs: songs, songGroups: songGroups,
+                                      artists: artists, albums: albums, playlists: playlists,
+                                      songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages,
+                                      aggregateErrors: aggregateErrors)
             loadedTabs.insert(tab)
         } catch {
             guard !Task.isCancelled, generation == request else { return }
@@ -174,22 +237,39 @@ final class SearchViewModel: ObservableObject {
         let request = generation
         let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let offset = songOffset
-        let limit = activeTab == .all ? 28 : 100
+        let limit = aggregateSearch == nil ? (activeTab == .all ? 28 : 100) : (activeTab == .all ? 6 : 20)
         isLoadingMoreSongs = true
         songPageError = nil
         defer { if generation == request { isLoadingMoreSongs = false } }
         do {
-            let result = try await search(keyword, .songs, limit, offset)
-            guard !Task.isCancelled, generation == request, tab == activeTab else { return }
-            let page = result.songs ?? []
-            var seen = Set(songs.map(\.id))
-            let additions = page.filter { seen.insert($0.id).inserted }
-            songs.append(contentsOf: additions)
-            songOffset += page.count
-            hasMoreSongs = !additions.isEmpty && page.count == limit
-                && (result.songCount.map { songOffset < $0 } ?? true)
-            snapshots[activeTab] = Snapshot(songs: songs, artists: artists, albums: albums,
-                playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
+            if let aggregateSearch {
+                let page = await aggregateSearch(keyword, limit, offset)
+                guard !Task.isCancelled, generation == request, tab == activeTab else { return }
+                var seen = Set(songs.map(\.id))
+                let additions = page.tracks.filter { seen.insert($0.id).inserted }
+                songs.append(contentsOf: additions)
+                songGroups = Self.merging(page.groups, into: songGroups)
+                songOffset = page.nextOffset
+                hasMoreSongs = page.hasMore && !additions.isEmpty
+                aggregateErrors = page.errors
+                if songs.isEmpty, !aggregateErrors.isEmpty {
+                    songPageError = aggregateErrors.joined(separator: "\n")
+                }
+            } else {
+                let result = try await search(keyword, .songs, limit, offset)
+                guard !Task.isCancelled, generation == request, tab == activeTab else { return }
+                let page = result.songs ?? []
+                var seen = Set(songs.map(\.id))
+                let additions = page.filter { seen.insert($0.id).inserted }
+                songs.append(contentsOf: additions)
+                songOffset += page.count
+                hasMoreSongs = !additions.isEmpty && page.count == limit
+                    && (result.songCount.map { songOffset < $0 } ?? true)
+            }
+            snapshots[activeTab] = Snapshot(songs: songs, songGroups: songGroups, artists: artists,
+                albums: albums, playlists: playlists, songOffset: songOffset,
+                hasMoreSongs: hasMoreSongs, cardPages: cardPages,
+                aggregateErrors: aggregateErrors)
         } catch {
             guard !Task.isCancelled, generation == request, tab == activeTab else { return }
             songPageError = error.localizedDescription
@@ -239,8 +319,9 @@ final class SearchViewModel: ObservableObject {
             let offset = page.offset + count
             cardPages[kind] = CardPage(offset: offset,
                 hasMore: added > 0 && count == limit && (total.map { offset < $0 } ?? true))
-            snapshots[activeTab] = Snapshot(songs: songs, artists: artists, albums: albums,
-                playlists: playlists, songOffset: songOffset, hasMoreSongs: hasMoreSongs, cardPages: cardPages)
+            snapshots[activeTab] = Snapshot(songs: songs, songGroups: songGroups, artists: artists,
+                albums: albums, playlists: playlists, songOffset: songOffset,
+                hasMoreSongs: hasMoreSongs, cardPages: cardPages, aggregateErrors: aggregateErrors)
         } catch {
             guard !Task.isCancelled, generation == request, tab == activeTab else { return }
             cardErrors[kind] = error.localizedDescription
@@ -254,6 +335,125 @@ final class SearchViewModel: ObservableObject {
         return additions.count
     }
 
+    private struct ProviderSongSearchPage {
+        let source: String
+        let tracks: [Track]
+        let hasMore: Bool
+        let error: String?
+    }
+
+    static func aggregateSongs(_ keyword: String, limit: Int, offset: Int) async -> AggregateSongsPage {
+        async let netease = searchSongs(on: .netease, keyword: keyword, limit: limit, offset: offset)
+        async let qq = searchSongs(on: .qq, keyword: keyword, limit: limit, offset: offset)
+        async let kugou = searchSongs(on: .kugou, keyword: keyword, limit: limit, offset: offset)
+        async let qishui = searchSongs(on: .qishui, keyword: keyword, limit: limit, offset: offset)
+        async let bodian = searchSongs(on: .bodian, keyword: keyword, limit: limit, offset: offset)
+        #if os(iOS)
+        async let bilibili = searchBilibili(keyword: keyword, limit: limit, offset: offset)
+        let pages = await [netease, qq, kugou, qishui, bodian, bilibili]
+        #else
+        let pages = await [netease, qq, kugou, qishui, bodian]
+        #endif
+        let currentProvider = MusicProviderContext.shared.current
+        let ordered = pages.sorted {
+            if $0.source == currentProvider.name { return true }
+            if $1.source == currentProvider.name { return false }
+            return $0.source < $1.source
+        }
+        let groups = ordered.compactMap { page in
+            page.tracks.isEmpty ? nil : SearchSongGroup(source: page.source, tracks: page.tracks)
+        }
+        return AggregateSongsPage(groups: groups, nextOffset: offset + limit,
+                                  hasMore: pages.contains(where: \.hasMore),
+                                  errors: pages.compactMap(\.error))
+    }
+
+    private static func searchSongs(on provider: MusicProvider, keyword: String,
+                                    limit: Int, offset: Int) async -> ProviderSongSearchPage {
+        do {
+            if provider == .netease {
+                let result = try await NeteaseAPI.searchNetease(keyword, type: .songs, limit: limit, offset: offset)
+                let tracks = result.songs ?? []
+                let hasMore = result.songCount.map { offset + tracks.count < $0 } ?? tracks.count == limit
+                return .init(source: provider.name, tracks: tracks, hasMore: hasMore, error: nil)
+            }
+
+            let songs: [ProviderSong]
+            let hasMore: Bool
+            switch provider {
+            case .qq:
+                songs = try await QQMusicAPI.shared.searchSongs(keyword: keyword, limit: limit, offset: offset)
+                hasMore = songs.count == limit
+            case .kugou:
+                let results = try await KugouMusicAPI.shared.searchSongs(
+                    keyword: keyword, limit: min(offset + limit, 100)
+                )
+                songs = Array(results.dropFirst(offset).prefix(limit))
+                hasMore = results.count >= offset + limit && songs.count == limit
+            case .qishui:
+                let result = try await QishuiMusicAPI.shared.search(
+                    keyword: keyword, type: .songs, limit: limit, offset: offset
+                )
+                songs = result.songs
+                hasMore = result.total.map { offset + songs.count < $0 } ?? songs.count == limit
+            case .bodian:
+                let result = try await BodianMusicAPI.shared.searchSongs(
+                    keyword: keyword, limit: limit, offset: offset
+                )
+                songs = result.songs
+                hasMore = result.total.map { offset + songs.count < $0 } ?? songs.count == limit
+            case .netease:
+                return .init(source: provider.name, tracks: [], hasMore: false, error: nil)
+            }
+            let tracks = try songs.map { try PlatformMusicAPI.shared.register($0) }
+            return .init(source: provider.name, tracks: tracks, hasMore: hasMore, error: nil)
+        } catch {
+            return .init(source: provider.name, tracks: [], hasMore: false,
+                          error: "\(provider.name)：\(error.localizedDescription)")
+        }
+    }
+
+    #if os(iOS)
+    private static func searchBilibili(keyword: String, limit: Int, offset: Int) async -> ProviderSongSearchPage {
+        do {
+            let videos = try await BilibiliIOSAPI.shared.search(
+                keyword, page: max(1, offset / max(limit, 1) + 1), pageSize: limit
+            )
+            var tracks: [Track] = []
+            var detailErrors: [String] = []
+            for video in videos {
+                do {
+                    let detailed = video.parts.isEmpty
+                        ? try await BilibiliIOSAPI.shared.video(bvid: video.bvid)
+                        : video
+                    tracks.append(try BilibiliPlaybackController.previewTrack(detailed))
+                } catch {
+                    detailErrors.append(error.localizedDescription)
+                }
+            }
+            let error = detailErrors.isEmpty ? nil : "哔哩哔哩：\(detailErrors.joined(separator: "；"))"
+            return .init(source: "哔哩哔哩", tracks: tracks, hasMore: videos.count == limit, error: error)
+        } catch {
+            return .init(source: "哔哩哔哩", tracks: [], hasMore: false,
+                          error: "哔哩哔哩：\(error.localizedDescription)")
+        }
+    }
+    #endif
+
+    private static func merging(_ additions: [SearchSongGroup],
+                                into existing: [SearchSongGroup]) -> [SearchSongGroup] {
+        var merged = existing
+        for addition in additions {
+            guard let index = merged.firstIndex(where: { $0.id == addition.id }) else {
+                merged.append(addition)
+                continue
+            }
+            let knownIDs = Set(merged[index].tracks.map(\.id))
+            merged[index] = SearchSongGroup(source: addition.source,
+                tracks: merged[index].tracks + addition.tracks.filter { !knownIDs.contains($0.id) })
+        }
+        return merged
+    }
 }
 
 struct SearchView: View {
@@ -269,7 +469,12 @@ struct SearchView: View {
 
     init(query: String, focusRequested: Binding<Bool> = .constant(false)) {
         _focusRequested = focusRequested
-        _model = StateObject(wrappedValue: SearchViewModel(query: query))
+        _model = StateObject(wrappedValue: SearchViewModel(
+            query: query,
+            aggregateSearch: { keyword, limit, offset in
+                await SearchViewModel.aggregateSongs(keyword, limit: limit, offset: offset)
+            }
+        ))
         _searchText = State(initialValue: query)
     }
 
@@ -473,7 +678,9 @@ struct SearchView: View {
 
     private var currentEmpty: Bool {
         switch model.tab {
-        case .all: return model.songs.isEmpty && model.artists.isEmpty
+        case .all:
+            return model.songs.isEmpty && model.artists.isEmpty
+                && model.albums.isEmpty && model.playlists.isEmpty
         case .songs: return model.songs.isEmpty
         case .artists: return model.artists.isEmpty
         case .albums: return model.albums.isEmpty
@@ -483,7 +690,41 @@ struct SearchView: View {
 
     @ViewBuilder
     private func songResults(_ tracks: [Track]) -> some View {
-        MusicTrackPanel(tracks: tracks, onLastTrackAppear: requestMoreSongs)
+        MusicTrackPanel(tracks: tracks, showsLikeButton: true, onLastTrackAppear: requestMoreSongs)
+    }
+
+    @ViewBuilder
+    private func aggregateSongGroups(horizontal: Bool) -> some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.section) {
+            ForEach(model.songGroups) { group in
+                VStack(alignment: .leading, spacing: Theme.Spacing.control) {
+                    SectionHeader(title: LocalizedStringKey(group.source))
+                        .padding(.horizontal, Theme.Layout.contentInset)
+                    MusicTrackPanel(
+                        tracks: group.tracks,
+                        scrollsHorizontally: horizontal,
+                        showsHorizontalPanel: searchSongsShowPanel,
+                        showsLikeButton: true,
+                        onLastTrackAppear: !horizontal && group.id == model.songGroups.last?.id
+                            ? requestMoreSongs : nil,
+                        horizontalLoading: horizontal && group.id == model.songGroups.last?.id
+                            ? .init(hasMore: model.hasMoreSongs, isLoading: model.isLoadingMoreSongs,
+                                    error: model.songPageError, loadMore: { await model.loadMoreSongs() })
+                            : HorizontalPageLoading()
+                    )
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var aggregateErrorNotice: some View {
+        if !model.aggregateErrors.isEmpty {
+            Text("部分平台搜索失败：\(model.aggregateErrors.joined(separator: "；"))")
+                .font(Theme.Typography.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, Theme.Layout.contentInset)
+        }
     }
 
     private func requestMoreSongs() {
@@ -509,17 +750,23 @@ struct SearchView: View {
     private var tabContent: some View {
         switch model.tab {
         case .all:
+            aggregateErrorNotice
             if !model.songs.isEmpty {
                 VStack(alignment: .leading, spacing: Theme.Spacing.section) {
                     SectionHeader(title: "单曲") {
                         model.tab = .songs
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
-                    MusicTrackPanel(tracks: model.songs, scrollsHorizontally: true,
-                                    showsHorizontalPanel: searchSongsShowPanel,
-                                    horizontalLoading: .init(hasMore: model.hasMoreSongs,
-                                        isLoading: model.isLoadingMoreSongs, error: model.songPageError,
-                                        loadMore: { await model.loadMoreSongs() }))
+                    if model.songGroups.isEmpty {
+                        MusicTrackPanel(tracks: model.songs, scrollsHorizontally: true,
+                                        showsHorizontalPanel: searchSongsShowPanel,
+                                        showsLikeButton: true,
+                                        horizontalLoading: .init(hasMore: model.hasMoreSongs,
+                                            isLoading: model.isLoadingMoreSongs, error: model.songPageError,
+                                            loadMore: { await model.loadMoreSongs() }))
+                    } else {
+                        aggregateSongGroups(horizontal: true)
+                    }
                 }
             }
             if !model.artists.isEmpty {
@@ -548,7 +795,15 @@ struct SearchView: View {
                     .frame(minHeight: 300)
             }
         case .songs:
-            songResults(model.songs)
+            aggregateErrorNotice
+            if model.songs.isEmpty && !model.isLoading {
+                EmptyStateView(icon: "magnifyingglass", title: "没有找到相关歌曲")
+                    .frame(minHeight: 300)
+            } else if model.songGroups.isEmpty {
+                songResults(model.songs)
+            } else {
+                aggregateSongGroups(horizontal: false)
+            }
             songPageFooter
         case .artists:
             CardGrid(minWidth: 140, fixedColumnWidth: false) {

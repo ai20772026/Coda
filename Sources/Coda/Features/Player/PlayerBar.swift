@@ -128,7 +128,7 @@ private struct DockedPlayerBar: View {
     }
 
     private var favoriteButton: some View {
-        PlayerFavoriteButton(trackID: player.currentTrack?.id, size: 22, side: 44)
+        PlayerFavoriteButton(trackID: player.currentTrack?.id, track: player.currentTrack, size: 22, side: 44)
     }
 }
 
@@ -241,18 +241,20 @@ struct PlayerHeartIcon: View {
 /// A single bounce confirms a completed favorite request from this button.
 struct PlayerFavoriteButton: View {
     let trackID: Int?
+    var track: Track? = nil
     var size: CGFloat = 22
     var side: CGFloat = 44
     var tint: Color = .primary
 
     var body: some View {
-        PlayerFavoriteButtonBody(trackID: trackID, size: size, side: side, tint: tint)
-            .id(trackID)
+        PlayerFavoriteButtonBody(trackID: trackID, track: track, size: size, side: side, tint: tint)
+            .id(track?.id ?? trackID ?? 0)
     }
 }
 
 private struct PlayerFavoriteButtonBody: View {
     let trackID: Int?
+    let track: Track?
     let size: CGFloat
     let side: CGFloat
     let tint: Color
@@ -262,23 +264,32 @@ private struct PlayerFavoriteButtonBody: View {
 
     private var canChangeFavorite: Bool {
         #if os(iOS)
+        if let track, track.platformSong?.source == .bilibili {
+            return BilibiliIOSAPI.shared.isLoggedIn
+        }
         if let trackID, PlatformMusicAPI.shared.isBilibiliTrack(trackID) {
             return BilibiliIOSAPI.shared.isLoggedIn
         }
         #endif
+        if let track {
+            let trackProvider = track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease
+            return trackProvider == account.provider && account.provider.supportsFavoriteChanges
+        }
         return account.provider.supportsFavoriteChanges
     }
 
     var body: some View {
-        let liked = trackID.map { account.isLiked($0) } ?? false
+        let liked = track.map { account.isLiked($0) } ?? (trackID.map { account.isLiked($0) } ?? false)
         Button {
             guard let trackID, !isUpdating else { return }
             let session = account.sessionRevision
             isUpdating = true
             Task { @MainActor in
                 defer { isUpdating = false }
-                await account.toggleLike(trackID: trackID)
-                if !liked, account.sessionRevision == session, account.isLiked(trackID) {
+                if let track { await account.toggleLike(track) }
+                else { await account.toggleLike(trackID: trackID) }
+                let isLiked = track.map { account.isLiked($0) } ?? account.isLiked(trackID)
+                if !liked, account.sessionRevision == session, isLiked {
                     feedbackTrigger += 1
                 }
             }

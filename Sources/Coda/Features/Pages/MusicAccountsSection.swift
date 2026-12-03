@@ -95,6 +95,7 @@ struct MusicAccountsSection: View {
     }
     private func accountCard(_ item: MusicAccount) -> some View {
         let isCurrent = manager.currentID == item.id
+        let isBrowsingAsGuest = manager.isBrowsingAsGuest(item.provider)
         return VStack(spacing: 8) {
             CachedAsyncImage(url: item.avatarURL.flatMap(URL.init(string:))) {
                 ZStack {
@@ -117,16 +118,19 @@ struct MusicAccountsSection: View {
             .padding(.top, 4)
             Text(item.nickname).font(.subheadline.weight(.semibold)).lineLimit(1)
             Text(item.provider.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Text(membershipTitle(item))
+            Text(isBrowsingAsGuest ? "当前游客浏览" : membershipTitle(item))
                 .font(.caption)
-                .foregroundStyle(item.membership?.membership.isMember == true ? Theme.accent : .secondary)
+                .foregroundStyle(isBrowsingAsGuest
+                    ? Color.secondary
+                    : (item.membership?.membership.isMember == true ? Theme.accent : Color.secondary))
                 .lineLimit(1)
         }
         .padding(.bottom, 4)
         .padding(12)
         .frame(width: 132)
-        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.quaternary.opacity(isCurrent ? 0.9 : 0.5)))
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(isCurrent ? Theme.accent.opacity(0.6) : .clear, lineWidth: 1))
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(.quaternary.opacity(isCurrent || isBrowsingAsGuest ? 0.9 : 0.5)))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(isCurrent || isBrowsingAsGuest ? Theme.accent.opacity(0.6) : .clear, lineWidth: 1))
         .overlay(alignment: .topLeading) {
             AccountValidityBadge(status: manager.validity(for: item)).padding(12)
         }
@@ -154,7 +158,7 @@ struct MusicAccountsSection: View {
     /// Platforms without a saved account, plus the one currently browsed signed out.
     private var guestProviders: [MusicProvider] {
         let saved = Set(manager.accounts.map(\.provider))
-        return MusicProvider.allCases.filter { !saved.contains($0) || manager.isBrowsingAsGuest($0) }
+        return MusicProvider.allCases.filter { !saved.contains($0) }
     }
 
     /// A blank card for a platform with no account: tapping browses it as a guest,

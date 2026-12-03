@@ -545,7 +545,18 @@ final class BilibiliIOSAPI {
         let result = try await request("/x/v3/fav/resource/has", query: [
             ("rid", "\(aid)"), ("type", "2"),
         ])
-        let data = result["data"]
+        guard let data = result["data"] else { throw BilibiliAPIError.invalidResponse }
+        if let object = data as? [String: Any] {
+            if let state = Self.int64(object["\(folderID)"]) { return state > 0 }
+            if let match = object["\(folderID)"] as? [String: Any],
+               let state = Self.int64(match["fav_state"] ?? match["favState"] ?? match["state"]) {
+                return state > 0
+            }
+            if Self.int64(object["id"] ?? object["media_id"] ?? object["mediaId"]) == folderID,
+               let state = Self.int64(object["fav_state"] ?? object["favState"] ?? object["state"]) {
+                return state > 0
+            }
+        }
         let folders: [[String: Any]]?
         if let list = data as? [[String: Any]] {
             folders = list
@@ -558,7 +569,7 @@ final class BilibiliIOSAPI {
         guard let folder = folders.first(where: {
             Self.int64($0["id"] ?? $0["media_id"] ?? $0["mediaId"]) == folderID
         }) else { return false }
-        guard let state = Self.int64(folder["fav_state"] ?? folder["favState"]) else {
+        guard let state = Self.int64(folder["fav_state"] ?? folder["favState"] ?? folder["state"]) else {
             throw BilibiliAPIError.invalidResponse
         }
         return state > 0

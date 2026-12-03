@@ -250,6 +250,27 @@ final class AccountStore: ObservableObject {
         return likedTrackIDs.contains(trackID)
     }
 
+    func isLiked(_ track: Track) -> Bool {
+        #if os(iOS)
+        if track.platformSong?.source == .bilibili,
+           let reference = track.platformSong?.bilibili {
+            return BilibiliIOSAPI.shared.isLoggedIn && bilibiliFavoriteAIDs.contains(reference.aid)
+        }
+        #endif
+        return isLiked(track.id)
+    }
+
+    func toggleLike(_ track: Track) async {
+        #if os(iOS)
+        if track.platformSong?.source == .bilibili,
+           let reference = track.platformSong?.bilibili {
+            await toggleBilibiliLike(reference)
+            return
+        }
+        #endif
+        await toggleLike(trackID: track.id)
+    }
+
     func toggleLike(trackID: Int) async {
         #if os(iOS)
         if let reference = PlatformMusicAPI.shared.bilibiliReference(trackID) {

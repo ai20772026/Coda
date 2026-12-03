@@ -6,6 +6,7 @@ struct LibraryView: View {
     @Binding var showLogin: Bool
     @Environment(\.openDestination) private var openDestination
     @EnvironmentObject private var account: AccountStore
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @State private var showSettings = false
     #if os(iOS)
     @ObservedObject private var player = PlayerService.shared
@@ -131,6 +132,30 @@ struct LibraryView: View {
                     }
                 }
             }
+            Button {
+                openDestination(.localFavorites)
+            } label: {
+                HStack(spacing: Theme.Spacing.control) {
+                    Image(systemName: "bookmark.fill")
+                        .foregroundStyle(Theme.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("本地收藏夹").font(.subheadline.weight(.semibold))
+                        Text("\(localFavorites.tracks.count) 首 · 保存在本机")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(Theme.Spacing.component)
+                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 14))
+                .contentShape(RoundedRectangle(cornerRadius: 14))
+            }
+            .buttonStyle(.plain)
+            .padding(.horizontal, 16)
+
             if account.hasAuthCookie {
                 HStack {
                     SectionHeader(title: LocalizedStringKey(account.provider.playlistSectionTitle), action: {
@@ -274,6 +299,16 @@ struct LibraryView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .buttonStyle(.pressable)
                         .listRowSeparator(.hidden)
+                }
+            }
+
+            Section("本地收藏") {
+                NavigationLink(value: Destination.localFavorites) {
+                    Label("本地收藏夹", systemImage: "bookmark.fill")
+                        .foregroundStyle(Theme.accent)
+                    Spacer()
+                    Text("\(localFavorites.tracks.count)")
+                        .foregroundStyle(.secondary)
                 }
             }
 

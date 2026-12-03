@@ -18,6 +18,7 @@ struct AddToPlaylistContent: View {
     let onClose: () -> Void
     @EnvironmentObject private var account: AccountStore
     @Environment(\.nowPlayingFlushPanelEdges) private var flushPanelEdges
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @State private var query = ""
     @State private var newName = ""
     @State private var showsCreate = false
@@ -28,6 +29,14 @@ struct AddToPlaylistContent: View {
     private var foreground: Color { isPlayerPanel ? .white : .primary }
     private var secondaryForeground: Color { isPlayerPanel ? .white.opacity(0.6) : .secondary }
     private var separator: Color { isPlayerPanel ? .white.opacity(0.08) : .primary.opacity(0.08) }
+    private var canAddToCurrentProviderPlaylist: Bool {
+        guard track.platformSong?.source != .bilibili else { return false }
+        let trackProvider = track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease
+        return trackProvider == account.provider && account.provider.supports(.playlistTrackAddition)
+    }
+    private var trackSourceName: String {
+        track.platformSong?.source.displayName ?? MusicProvider.netease.name
+    }
 
     private var playlists: [PlaylistSummary] {
         account.createdPlaylists.filter {
@@ -38,7 +47,7 @@ struct AddToPlaylistContent: View {
     var body: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
             HStack {
-                Text("添加到歌单")
+                Text(canAddToCurrentProviderPlaylist ? "添加到歌单" : "本地收藏")
                     .font(Theme.Typography.sectionTitle.weight(.bold))
                 Spacer()
                 Button {
@@ -57,41 +66,59 @@ struct AddToPlaylistContent: View {
                 .disabled(isSaving)
             }
 
-            HStack(spacing: Theme.Spacing.control) {
-                Image(systemName: "magnifyingglass")
-                TextField("搜索歌单", text: $query)
-                    .textFieldStyle(.plain)
-                    #if os(iOS)
-                    .submitLabel(.search)
-                    #endif
-                if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
-                        .accessibilityLabel("清除搜索")
+            if !canAddToCurrentProviderPlaylist {
+                VStack(alignment: .leading, spacing: Theme.Spacing.component) {
+                    Text("\(trackSourceName)歌曲不能加入当前音乐平台歌单，可保存到本机的本地收藏夹。")
+                        .font(Theme.Typography.secondary)
+                        .foregroundStyle(secondaryForeground)
+                    Button(action: toggleLocalFavorite) {
+                        Label(localFavorites.contains(track) ? "从本地收藏夹移除" : "添加到本地收藏夹",
+                              systemImage: localFavorites.contains(track) ? "bookmark.fill" : "bookmark")
+                            .font(Theme.Typography.body.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Theme.accent)
                 }
-            }
-            .foregroundStyle(secondaryForeground)
-            .padding(Theme.Spacing.control)
-            .modifier(PlaylistControlSurface(isPlayerPanel: isPlayerPanel,
-                playerFill: .black.opacity(0.18), shape: Capsule()))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, Theme.Spacing.component)
+            } else {
+                HStack(spacing: Theme.Spacing.control) {
+                    Image(systemName: "magnifyingglass")
+                    TextField("搜索歌单", text: $query)
+                        .textFieldStyle(.plain)
+                        #if os(iOS)
+                        .submitLabel(.search)
+                        #endif
+                    if !query.isEmpty {
+                        Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                            .accessibilityLabel("清除搜索")
+                    }
+                }
+                .foregroundStyle(secondaryForeground)
+                .padding(Theme.Spacing.control)
+                .modifier(PlaylistControlSurface(isPlayerPanel: isPlayerPanel,
+                    playerFill: .black.opacity(0.18), shape: Capsule()))
 
-            ScrollView(showsIndicators: false) {
-                LazyVStack(spacing: 0) {
-                    creationRow
-                    Divider().overlay(separator)
-                    ForEach(playlists) { playlist in
-                        playlistRow(playlist)
+                ScrollView(showsIndicators: false) {
+                    LazyVStack(spacing: 0) {
+                        creationRow
                         Divider().overlay(separator)
-                    }
-                    if playlists.isEmpty {
-                        Text(query.isEmpty ? "还没有创建歌单" : "没有找到匹配的歌单")
-                            .foregroundStyle(secondaryForeground)
-                            .frame(maxWidth: .infinity, minHeight: 100)
+                        ForEach(playlists) { playlist in
+                            playlistRow(playlist)
+                            Divider().overlay(separator)
+                        }
+                        if playlists.isEmpty {
+                            Text(query.isEmpty ? "还没有创建歌单" : "没有找到匹配的歌单")
+                                .foregroundStyle(secondaryForeground)
+                                .frame(maxWidth: .infinity, minHeight: 100)
+                        }
                     }
                 }
+                #if os(iOS)
+                .scrollDismissesKeyboard(.interactively)
+                #endif
             }
-            #if os(iOS)
-            .scrollDismissesKeyboard(.interactively)
-            #endif
         }
         .buttonStyle(.plain)
         .foregroundStyle(foreground)
@@ -100,7 +127,9 @@ struct AddToPlaylistContent: View {
         .padding(.bottom, isPlayerPanel && flushPanelEdges ? 0 : Theme.Spacing.small)
         .disabled(isSaving)
         .overlay { if isSaving { ProgressView().tint(foreground) } }
-        .task(id: account.authenticatedAccountID) { await loadMembership() }
+        .task(id: account.offlineScope ?? "guest") {
+            if canAddToCurrentProviderPlaylist { await loadMembership() }
+        }
         .onDisappear { isNameFocused = false }
     }
 
@@ -239,6 +268,10 @@ struct AddToPlaylistContent: View {
 
     private func save(to playlist: PlaylistSummary? = nil) {
         guard !isSaving else { return }
+        if !canAddToCurrentProviderPlaylist {
+            toggleLocalFavorite()
+            return
+        }
         guard account.isLoggedIn else {
             ToastCenter.shared.show("登录后即可收藏歌曲")
             return
@@ -269,6 +302,17 @@ struct AddToPlaylistContent: View {
             } catch {
                 ToastCenter.shared.show("收藏失败：\(error.localizedDescription)")
                 await account.refreshLibrary()
+            }
+        }
+
+        private func toggleLocalFavorite() {
+            let wasSaved = localFavorites.contains(track)
+            do {
+                try localFavorites.toggle(track)
+                ToastCenter.shared.show(wasSaved ? "已从本地收藏夹移除" : "已添加到本地收藏夹")
+                onClose()
+            } catch {
+                ToastCenter.shared.show("本地收藏失败：\(error.localizedDescription)")
             }
         }
     }

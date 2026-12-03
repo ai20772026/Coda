@@ -302,7 +302,7 @@ final class ShortcutManager: ObservableObject {
                 player.cycleRepeatMode()
             case .toggleLike:
                 if let track = player.currentTrack {
-                    await AccountStore.shared.toggleLike(trackID: track.id)
+                    await AccountStore.shared.toggleLike(track)
                 }
             case .toggleLyrics:
                 player.activePanel = player.activePanel == .lyrics ? nil : .lyrics

@@ -129,6 +129,37 @@ struct SearchRefreshTests {
         #expect(model.songPageError == nil)
     }
 
+    @Test func aggregateSearchKeepsProviderGroupsAndPaginatesTogether() async throws {
+        let first = try result(id: 1).songs!.first!
+        let second = try result(id: 2).songs!.first!
+        let third = try result(id: 3).songs!.first!
+        let empty = try page([])
+        var offsets: [Int] = []
+        let model = SearchViewModel(query: "multi",
+            search: { _, _, _, _ in empty },
+            aggregateSearch: { _, limit, offset in
+                offsets.append(offset)
+                if offset == 0 {
+                    return .init(groups: [
+                        .init(source: "网易云音乐", tracks: [first]),
+                        .init(source: "QQ 音乐", tracks: [second]),
+                    ], nextOffset: offset + limit, hasMore: true, errors: ["酷狗音乐：网络错误"])
+                }
+                return .init(groups: [
+                    .init(source: "QQ 音乐", tracks: [second, third]),
+                ], nextOffset: offset + limit, hasMore: false, errors: [])
+            })
+        model.tab = .songs
+        await model.load(tab: .songs)
+
+        #expect(model.songGroups.map(\.source) == ["网易云音乐", "QQ 音乐"])
+        #expect(model.aggregateErrors == ["酷狗音乐：网络错误"])
+        await model.loadMoreSongs()
+        #expect(offsets == [0, 20])
+        #expect(model.songs.map(\.id) == [1, 2, 3])
+        #expect(model.songGroups[1].tracks.map(\.id) == [2, 3])
+    }
+
     private func cardPage(_ ids: [Int], total: Int) throws -> NeteaseAPI.SearchResult {
         let entries = ids.map { ["id": $0, "name": "card"] as [String: Any] }
         return try JSONDecoder().decode(NeteaseAPI.SearchResult.self,

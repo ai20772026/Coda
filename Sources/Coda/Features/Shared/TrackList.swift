@@ -77,6 +77,7 @@ struct TrackRow: View {
 
     private let player = PlayerService.shared
     @ObservedObject private var playback = TrackRowPlaybackState.shared
+    @ObservedObject private var localFavorites = LocalFavoritesStore.shared
     @EnvironmentObject private var account: AccountStore
     @Environment(\.openDestination) private var openDestination
     @Environment(\.colorScheme) private var colorScheme
@@ -134,7 +135,13 @@ struct TrackRow: View {
             return BilibiliIOSAPI.shared.isLoggedIn
         }
         #endif
-        return account.provider.supportsFavoriteChanges
+        let trackProvider = track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease
+        return trackProvider == account.provider && account.provider.supportsFavoriteChanges
+    }
+    private var canAddToCurrentProviderPlaylist: Bool {
+        guard track.platformSong?.source != .bilibili else { return false }
+        let trackProvider = track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease
+        return trackProvider == account.provider && account.provider.supports(.playlistTrackAddition)
     }
     private var showsArtwork: Bool {
         #if os(iOS)
@@ -261,6 +268,16 @@ struct TrackRow: View {
         else if isPlayable { onPlay() }
     }
 
+    private func toggleLocalFavorite() {
+        let wasSaved = localFavorites.contains(track)
+        do {
+            try localFavorites.toggle(track)
+            ToastCenter.shared.show(wasSaved ? "已从本地收藏夹移除" : "已添加到本地收藏夹")
+        } catch {
+            ToastCenter.shared.show("本地收藏失败：\(error.localizedDescription)")
+        }
+    }
+
     @ViewBuilder
     private var artwork: some View {
         #if os(iOS)
@@ -368,14 +385,15 @@ struct TrackRow: View {
     }
 
     private var songTitle: Text {
-        let title = Text(track.name)
+        var title = Text(track.name)
             .font(Theme.Typography.trackTitle)
             .foregroundColor(isCurrent ? (!isCompact && style == .likedMusic ? Theme.LikedMusic.accent(colorScheme) : Theme.accent) : .primary)
-        guard let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact else { return title }
-        // One text run truncates once, after giving the main title its full width.
-        return title + Text("  (\(subtitle))")
-            .font(.system(size: 12))
-            .foregroundColor(Color.secondary.opacity(0.6))
+        if let subtitle = track.subtitle, !subtitle.isEmpty, !isCompact {
+            title = title + Text("  (\(subtitle))")
+                .font(.system(size: 12))
+                .foregroundColor(Color.secondary.opacity(0.6))
+        }
+        return title
     }
 
     private var likeAndDuration: some View {
@@ -392,7 +410,7 @@ struct TrackRow: View {
             }
             #endif
             if showsLikeButton && canChangeFavorite {
-                let liked = account.isLiked(track.id)
+                let liked = account.isLiked(track)
                 PlayerHeartIcon(liked: liked, size: 18)
                     .frame(width: 24, height: 24)
                     .opacity(liked ? 1 : 0)
@@ -400,6 +418,17 @@ struct TrackRow: View {
                     .accessibilityElement(children: .ignore)
                     .accessibilityLabel("已喜欢")
                     .accessibilityHidden(!liked)
+            }
+            if showsLikeButton {
+                Button(action: toggleLocalFavorite) {
+                    Image(systemName: localFavorites.contains(track) ? "bookmark.fill" : "bookmark")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(localFavorites.contains(track) ? Theme.accent : .secondary)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(localFavorites.contains(track) ? "从本地收藏夹移除" : "添加到本地收藏夹")
             }
 
             if let chartRank {
@@ -493,14 +522,18 @@ struct TrackRow: View {
         if account.provider == .qq {
             Button("歌曲相关内容") { openDestination(.qqBrowse(.songRelated(track.id))) }
         }
-        let liked = account.isLiked(track.id)
+        let locallySaved = localFavorites.contains(track)
+        Button(action: toggleLocalFavorite) {
+            Label(locallySaved ? "从本地收藏夹移除" : "添加到本地收藏夹",
+                  systemImage: locallySaved ? "bookmark.fill" : "bookmark")
+        }
         if canChangeFavorite {
+        let liked = account.isLiked(track)
         Button(liked ? String(localized: "从「我喜欢」中移除") : String(localized: "添加到「我喜欢」")) {
-            Task { await account.toggleLike(trackID: track.id) }
+            Task { await account.toggleLike(track) }
         }
         }
-        if track.platformSong?.source != .bilibili,
-           account.provider.supports(.playlistTrackAddition) {
+        if canAddToCurrentProviderPlaylist {
         Button("收藏到歌单…") {
             #if os(macOS)
             AddToPlaylistPresenter.shared.track = track
@@ -526,7 +559,7 @@ struct TrackRow: View {
             }
         }
         #if os(macOS)
-        if !account.isLiked(track.id), let onRecommendationReduced {
+        if !account.isLiked(track), let onRecommendationReduced {
             Button(String(localized: "减少推荐"), role: .destructive) {
                 guard !isReducingRecommendation else { return }
                 let trackID = track.id

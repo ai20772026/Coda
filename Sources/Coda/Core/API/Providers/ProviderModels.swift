@@ -40,6 +40,17 @@ enum ProviderSongSource: String, Codable, Sendable {
     case bodian
     case bilibili
 
+    var displayName: String {
+        switch self {
+        case .netease: return "网易云音乐"
+        case .qq: return "QQ 音乐"
+        case .kugou: return "酷狗音乐"
+        case .qishui: return "汽水音乐"
+        case .bodian: return "波点音乐"
+        case .bilibili: return "哔哩哔哩"
+        }
+    }
+
     /// 兼容旧版本地收藏：未知或已下线来源统一回退为网易云
     init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)

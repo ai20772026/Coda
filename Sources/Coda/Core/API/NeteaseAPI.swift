@@ -9,9 +9,10 @@ enum NeteaseAPI {
     private static let playbackLog = Logger(subsystem: "wow.caicai.coda", category: "netease-playback")
 
     private static func eapi<T: Decodable>(
-        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:]
+        _ type: T.Type, _ path: String, _ payload: [String: Any] = [:],
+        requireNetease: Bool = true
     ) async throws -> T {
-        try MusicProviderContext.shared.requireNetease()
+        if requireNetease { try MusicProviderContext.shared.requireNetease() }
         let ticket = MusicProviderContext.shared.ticket
         let data = try await client.eapi(path, payload)
         try MusicProviderContext.shared.check(ticket)
@@ -1164,9 +1165,17 @@ enum NeteaseAPI {
                        limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
         if MusicProviderContext.shared.current != .netease { return try await PlatformMusicAPI.shared.search(keywords, type: type, limit: limit, offset: offset) }
         try MusicProviderContext.shared.requireNetease()
+        return try await searchNetease(keywords, type: type, limit: limit, offset: offset)
+    }
+
+    static func searchNetease(_ keywords: String, type: SearchType,
+                              limit: Int = 30, offset: Int = 0) async throws -> SearchResult {
+        let ticket = MusicProviderContext.shared.ticket
         let resp = try await eapi(SearchResponse.self, "/cloudsearch/pc",
                                   ["s": keywords, "type": type.rawValue,
-                                   "limit": limit, "offset": offset, "total": true])
+                                   "limit": limit, "offset": offset, "total": true],
+                                  requireNetease: false)
+        try MusicProviderContext.shared.check(ticket)
         return resp.result ?? SearchResult(songs: nil, albums: nil, artists: nil, playlists: nil,
                                            songCount: nil, albumCount: nil, artistCount: nil, playlistCount: nil)
     }
