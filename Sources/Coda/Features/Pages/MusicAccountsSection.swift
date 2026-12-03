@@ -5,9 +5,31 @@ import SwiftUI
 /// presentation attached to a Section/row is torn down when the List re-renders.
 @MainActor
 final class MusicAccountsPresentation: ObservableObject {
-    @Published var addingProvider: MusicProvider?
+    @Published var sheet: MusicAccountsSheet?
     @Published var errorMessage: String?
     @Published var pendingRemoval: MusicAccount?
+    #if os(iOS)
+    @Published var confirmBilibiliLogout = false
+    @Published var bilibiliAccountName: String?
+    #endif
+}
+
+enum MusicAccountsSheet: Identifiable {
+    case provider(MusicProvider)
+    #if os(iOS)
+    case bilibiliLogin
+    case bilibiliBrowser
+    #endif
+
+    var id: String {
+        switch self {
+        case .provider(let provider): return "provider:\(provider.rawValue)"
+        #if os(iOS)
+        case .bilibiliLogin: return "bilibili-login"
+        case .bilibiliBrowser: return "bilibili-browser"
+        #endif
+        }
+    }
 }
 
 struct MusicAccountsSection: View {
@@ -22,6 +44,9 @@ struct MusicAccountsSection: View {
                 HStack(alignment: .top, spacing: 12) {
                     ForEach(manager.accounts) { item in accountCard(item) }
                     ForEach(guestProviders) { provider in guestCard(provider) }
+                    #if os(iOS)
+                    BilibiliAccountCard(presentation: presentation)
+                    #endif
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
@@ -33,7 +58,7 @@ struct MusicAccountsSection: View {
                 ForEach(MusicProvider.allCases) { provider in
                     Button(provider.name) {
                         // Scanning adds the account to the list; the active platform stays as is.
-                        presentation.addingProvider = provider
+                        presentation.sheet = .provider(provider)
                     }
                 }
             } label: {
@@ -155,7 +180,7 @@ struct MusicAccountsSection: View {
             .padding(.top, 4)
             Text(isCurrent ? "游客" : "未登录").font(.subheadline.weight(.semibold)).foregroundStyle(.secondary).lineLimit(1)
             Text(provider.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            Button("登录") { presentation.addingProvider = provider }
+            Button("登录") { presentation.sheet = .provider(provider) }
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(Theme.accent)
                 .buttonStyle(.borderless)
@@ -179,7 +204,9 @@ struct MusicAccountsSection: View {
                     Task { await perform { try await manager.browseAsGuest(provider) } }
                 }
             }
-            Button("登录\(provider.name)", systemImage: "person.badge.plus") { presentation.addingProvider = provider }
+            Button("登录\(provider.name)", systemImage: "person.badge.plus") {
+                presentation.sheet = .provider(provider)
+            }
         }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(isCurrent ? [.isSelected] : [.isButton])
@@ -199,6 +226,142 @@ struct MusicAccountsSection: View {
     }
     private func membershipTitle(_ item: MusicAccount) -> String { manager.membershipTitle(for: item) }
 }
+
+#if os(iOS)
+private struct BilibiliAccountCard: View {
+    @ObservedObject var presentation: MusicAccountsPresentation
+    @ObservedObject private var syncService = SyncService.shared
+    private var isLoggedIn: Bool { BilibiliIOSAPI.shared.isLoggedIn }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                if isLoggedIn {
+                    Circle().fill(.quaternary.opacity(0.5))
+                    Text(String((presentation.bilibiliAccountName ?? "B").prefix(1)))
+                        .font(.system(size: 28, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                } else {
+                    Circle()
+                        .strokeBorder(.secondary.opacity(0.35), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4]))
+                    Image(systemName: "play.rectangle")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .frame(width: 72, height: 72)
+            .overlay(Circle().strokeBorder(isLoggedIn ? Theme.accent : .clear, lineWidth: 2))
+            .overlay(alignment: .bottomTrailing) {
+                if isLoggedIn {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.white, Theme.accent)
+                }
+            }
+            .padding(.top, 4)
+
+            Text(isLoggedIn ? (presentation.bilibiliAccountName ?? "已登录") : "未登录")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isLoggedIn ? Color.primary : Color.secondary)
+                .lineLimit(1)
+            Text("哔哩哔哩")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            if isLoggedIn {
+                Text("已登录")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+                    .lineLimit(1)
+            } else {
+                Button("扫码登录") { presentation.sheet = .bilibiliLogin }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Theme.accent)
+                    .buttonStyle(.borderless)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.bottom, 4)
+        .padding(12)
+        .frame(width: 132)
+        .background(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .fill(.quaternary.opacity(isLoggedIn ? 0.9 : 0.25)))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .strokeBorder(isLoggedIn ? Theme.accent.opacity(0.6) : Color.secondary.opacity(0.2),
+                          style: StrokeStyle(lineWidth: 1, dash: isLoggedIn ? [] : [5, 4])))
+        .overlay(alignment: .topLeading) {
+            if isLoggedIn {
+                StatusDot(color: .green, help: "登录有效", accessibilityLabel: "登录状态：有效")
+                    .padding(12)
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if isLoggedIn {
+                Button(role: .destructive) {
+                    presentation.confirmBilibiliLogout = true
+                } label: {
+                    Image(systemName: "minus.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+                .padding(8)
+                .accessibilityLabel("退出哔哩哔哩账号")
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .onTapGesture {
+            if isLoggedIn {
+                presentation.sheet = .bilibiliBrowser
+            } else {
+                presentation.sheet = .bilibiliLogin
+            }
+        }
+        .contextMenu {
+            if isLoggedIn {
+                Button("打开哔哩哔哩", systemImage: "play.rectangle") {
+                    presentation.sheet = .bilibiliBrowser
+                }
+                Button("退出登录", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) {
+                    presentation.confirmBilibiliLogout = true
+                }
+            } else {
+                Button("扫码登录", systemImage: "qrcode") {
+                    presentation.sheet = .bilibiliLogin
+                }
+                if syncService.enabled, syncService.connected, !syncService.bilibiliLogins.isEmpty {
+                    Menu("恢复登录") {
+                        ForEach(syncService.bilibiliLogins, id: \.revision) { record in
+                            if let login = record.payload {
+                                Button("\(login.nickname) · \(login.accountID)") {
+                                    Task {
+                                        do {
+                                            try await syncService.importBilibiliLogin(record)
+                                            presentation.bilibiliAccountName = login.nickname
+                                        } catch {
+                                            presentation.errorMessage = error.localizedDescription
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(isLoggedIn ? "哔哩哔哩，已登录" : "哔哩哔哩，未登录")
+        .task {
+            guard isLoggedIn else { return }
+            do {
+                presentation.bilibiliAccountName = try await BilibiliIOSAPI.shared.verifiedLogin()?.nickname
+            } catch {
+                presentation.errorMessage = error.localizedDescription
+            }
+        }
+    }
+}
+#endif
 
 /// Whether the saved login still works on its platform: green valid, red expired,
 /// gray while checking or when the platform cannot tell.
@@ -297,10 +460,22 @@ private struct AccountActionLabelStyle: LabelStyle {
 struct MusicAccountsPresenter: ViewModifier {
     @ObservedObject var presentation: MusicAccountsPresentation
     @ObservedObject private var manager = MusicAccountManager.shared
+    var onBilibiliLogin: () -> Void = {}
 
     func body(content: Content) -> some View {
         content
-            .sheet(item: $presentation.addingProvider) { LoginSheet(addingProvider: $0) }
+            .sheet(item: $presentation.sheet) { sheet in
+                switch sheet {
+                case .provider(let provider):
+                    LoginSheet(addingProvider: provider)
+                #if os(iOS)
+                case .bilibiliLogin:
+                    BilibiliQRLoginView(onLogin: onBilibiliLogin)
+                case .bilibiliBrowser:
+                    BilibiliView()
+                #endif
+                }
+            }
             .alert("账号操作失败", isPresented: Binding(get: { presentation.errorMessage != nil }, set: { if !$0 { presentation.errorMessage = nil } })) {
                 Button("好", role: .cancel) { presentation.errorMessage = nil }
             } message: { Text(presentation.errorMessage ?? "") }

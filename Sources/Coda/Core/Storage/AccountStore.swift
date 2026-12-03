@@ -299,11 +299,7 @@ final class AccountStore: ObservableObject {
         guard BilibiliIOSAPI.shared.isLoggedIn,
               let reference = PlatformMusicAPI.shared.bilibiliReference(trackID) else { return }
         do {
-            let folders = try await BilibiliIOSAPI.shared.favoriteFolders()
-            guard let folder = folders.first else {
-                bilibiliFavoriteAIDs.remove(reference.aid)
-                return
-            }
+            let folder = try await BilibiliIOSAPI.shared.defaultFavoriteFolder()
             if try await BilibiliIOSAPI.shared.isFavorited(aid: reference.aid, folderID: folder.id) {
                 bilibiliFavoriteAIDs.insert(reference.aid)
             } else {
@@ -323,10 +319,7 @@ final class AccountStore: ObservableObject {
         guard pendingBilibiliLikes.insert(reference.aid).inserted else { return }
         defer { pendingBilibiliLikes.remove(reference.aid) }
         do {
-            let folders = try await BilibiliIOSAPI.shared.favoriteFolders()
-            guard let folder = folders.first else {
-                throw BilibiliAPIError.invalidResponse
-            }
+            let folder = try await BilibiliIOSAPI.shared.defaultFavoriteFolder()
             let liked = try await BilibiliIOSAPI.shared.isFavorited(aid: reference.aid, folderID: folder.id)
             try await BilibiliIOSAPI.shared.setFavorite(folderID: folder.id, aid: reference.aid, add: !liked)
             if liked {

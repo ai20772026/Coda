@@ -72,6 +72,7 @@ struct TrackRow: View {
     var onRemoved: (() -> Void)?
     var onRecommendationReduced: ((Track) -> Void)?
     var onDeleteFromCloud: ((Track) -> Void)?
+    var onOpenDetails: (() -> Void)?
     let onPlay: () -> Void
 
     private let player = PlayerService.shared
@@ -97,7 +98,8 @@ struct TrackRow: View {
          highlightsTopRanks: Bool = false, showsDuration: Bool = true, showsTrailingActions: Bool = true, showsLikeButton: Bool = true, showsAlbumSubtitle: Bool = false,
          chartRank: Int? = nil, previousChartRank: Int? = nil, chartGrowthRatio: Double? = nil,
          trailingText: String? = nil, removableFromPlaylistID: Int? = nil, onRemoved: (() -> Void)? = nil,
-         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil, onPlay: @escaping () -> Void) {
+         onRecommendationReduced: ((Track) -> Void)? = nil, onDeleteFromCloud: ((Track) -> Void)? = nil,
+         onOpenDetails: (() -> Void)? = nil, onPlay: @escaping () -> Void) {
         self.chartGrowthRatio = chartGrowthRatio
         self.chartRank = chartRank
         self.previousChartRank = previousChartRank
@@ -116,6 +118,7 @@ struct TrackRow: View {
         self.onRemoved = onRemoved
         self.onRecommendationReduced = onRecommendationReduced
         self.onPlay = onPlay
+        self.onOpenDetails = onOpenDetails
         _downloadState = ObservedObject(wrappedValue: DownloadManager.shared.trackState(for: track.id))
     }
 
@@ -478,10 +481,15 @@ struct TrackRow: View {
     private var contextMenuItems: some View {
         Button("播放") { onPlay() }
         TrackDownloadActions(track: track)
-        Button("下一首播放") {
-            player.addToPlayNext(track)
+        if track.platformSong?.source != .bilibili || (track.platformSong?.bilibili?.cid ?? 0) > 0 {
+            Button("下一首播放") {
+                player.addToPlayNext(track)
+            }
         }
         Divider()
+        if let onOpenDetails {
+            Button("视频详情", action: onOpenDetails)
+        }
         if account.provider == .qq {
             Button("歌曲相关内容") { openDestination(.qqBrowse(.songRelated(track.id))) }
         }
@@ -491,7 +499,8 @@ struct TrackRow: View {
             Task { await account.toggleLike(trackID: track.id) }
         }
         }
-        if account.provider.supports(.playlistTrackAddition) {
+        if track.platformSong?.source != .bilibili,
+           account.provider.supports(.playlistTrackAddition) {
         Button("收藏到歌单…") {
             #if os(macOS)
             AddToPlaylistPresenter.shared.track = track

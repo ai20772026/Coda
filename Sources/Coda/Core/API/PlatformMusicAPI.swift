@@ -877,7 +877,9 @@ final class PlatformMusicAPI {
             if item.source == .bilibili {
                 #if os(iOS)
                 guard let reference = item.bilibili else { throw MusicProviderError.missingTrack }
-                let url = try await BilibiliIOSAPI.shared.audioURL(bvid: reference.bvid, cid: reference.cid)
+                let url = try await BilibiliIOSAPI.shared.audioURL(
+                    bvid: reference.bvid, cid: reference.cid, duration: item.duration
+                )
                 try MusicProviderContext.shared.check(ticket)
                 result.append(try Self.decode(SongURLData.self, [
                     "id": id, "url": url.absoluteString, "br": 0, "size": 0,

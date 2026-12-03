@@ -12,9 +12,15 @@ private enum BilibiliSection: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct BilibiliVideoTrackEntry: Identifiable {
+    let video: BilibiliVideo
+    let track: Track
+    var id: String { video.id }
+}
+
 @MainActor
 private final class BilibiliViewModel: ObservableObject {
-    @Published var videos: [BilibiliVideo] = []
+    @Published var entries: [BilibiliVideoTrackEntry] = []
     @Published var folders: [BilibiliFavoriteFolder] = []
     @Published var errorMessage: String?
     @Published var isLoading = false
@@ -22,6 +28,7 @@ private final class BilibiliViewModel: ObservableObject {
     @Published var folderID: Int64?
     private let api = BilibiliIOSAPI.shared
     private var requestID = UUID()
+    var videos: [BilibiliVideo] { entries.map(\.video) }
 
     func load(query: String = "") async {
         let request = UUID()
@@ -47,13 +54,16 @@ private final class BilibiliViewModel: ObservableObject {
                 }
             case .search:
                 guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                    videos = []
+                    entries = []
                     return
                 }
                 nextVideos = try await api.search(query)
             }
+            let nextEntries = try nextVideos.map {
+                BilibiliVideoTrackEntry(video: $0, track: try BilibiliPlaybackController.previewTrack($0))
+            }
             guard requestID == request else { return }
-            videos = nextVideos
+            entries = nextEntries
         } catch {
             if requestID == request { errorMessage = error.localizedDescription }
         }
@@ -65,38 +75,25 @@ private final class BilibiliViewModel: ObservableObject {
         isLoading = false
         self.section = section
         folderID = nil
-        videos = []
+        entries = []
         folders = []
     }
 }
 
 @MainActor
-final class BilibiliPlaybackController: ObservableObject {
+final class BilibiliPlaybackController {
     static let shared = BilibiliPlaybackController()
 
-    @Published private(set) var hasBilibiliTrack = false
-    @Published private(set) var videoTitle = ""
-    @Published private(set) var partTitle = ""
-    @Published private(set) var isPlaying = false
-
     private var subscription: AnyCancellable?
-    private var lastTrackID: Int?
 
     private init() {
         let player = PlayerService.shared
-        subscription = Publishers.CombineLatest(player.$currentTrack, player.$isPlaying)
-            .sink { [weak self] track, playing in
+        subscription = player.$currentTrack
+            .removeDuplicates { $0?.id == $1?.id }
+            .sink { track in
+                guard track?.platformSong?.source == .bilibili, let trackID = track?.id else { return }
                 Task { @MainActor in
-                    let reference = track?.platformSong?.bilibili
-                    let isNewTrack = self?.lastTrackID != track?.id
-                    self?.lastTrackID = track?.id
-                    self?.hasBilibiliTrack = reference != nil
-                    self?.videoTitle = reference == nil ? "" : track?.album.name ?? ""
-                    self?.partTitle = reference?.partTitle ?? ""
-                    self?.isPlaying = reference != nil && playing
-                    if isNewTrack, reference != nil, let trackID = track?.id {
-                        await AccountStore.shared.refreshBilibiliFavoriteStatus(trackID: trackID)
-                    }
+                    await AccountStore.shared.refreshBilibiliFavoriteStatus(trackID: trackID)
                 }
             }
     }
@@ -109,9 +106,12 @@ final class BilibiliPlaybackController: ObservableObject {
         PlayerService.shared.play(tracks: tracks, source: .none, startAt: startAt)
     }
 
-    func toggle() {
-        guard hasBilibiliTrack else { return }
-        PlayerService.shared.togglePlayPause()
+    static func previewTrack(_ video: BilibiliVideo) throws -> Track {
+        let part = video.parts.first(where: { $0.page == video.requestedPage })
+            ?? video.parts.first
+            ?? BilibiliVideo.Part(cid: 0, page: video.requestedPage,
+                                 title: video.title, duration: video.duration)
+        return try track(video: video, part: part)
     }
 
     private static func track(video: BilibiliVideo, part: BilibiliVideo.Part) throws -> Track {
@@ -130,7 +130,7 @@ final class BilibiliPlaybackController: ObservableObject {
 struct BilibiliView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var model = BilibiliViewModel()
-    @ObservedObject private var playback = BilibiliPlaybackController.shared
+    @ObservedObject private var player = PlayerService.shared
     @State private var query = ""
     @State private var selectedVideo: BilibiliVideo?
 
@@ -205,22 +205,11 @@ struct BilibiliView: View {
                                 }
                             }
                         }
-                        ForEach(model.videos) { video in
-                            HStack(spacing: 8) {
-                                Button { selectedVideo = video } label: {
-                                    BilibiliVideoRow(video: video)
-                                }
-                                .buttonStyle(.plain)
-                                Button {
-                                    Task { await play(video) }
-                                } label: {
-                                    Image(systemName: "play.circle.fill")
-                                        .font(.title2)
-                                        .foregroundStyle(.tint)
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("播放 \(video.title)")
-                            }
+                        ForEach(model.entries.indices, id: \.self) { index in
+                            let entry = model.entries[index]
+                            TrackRow(track: entry.track, index: index + 1,
+                                     onOpenDetails: { selectedVideo = entry.video },
+                                     onPlay: { Task { await play(entry.video) } })
                         }
                     }
                     .listStyle(.plain)
@@ -232,10 +221,10 @@ struct BilibiliView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    if playback.hasBilibiliTrack {
-                        BilibiliMiniPlayer(playback: playback)
-                            .padding(.horizontal)
-                            .padding(.bottom, 8)
+                    if player.hasCurrentTrack {
+                        IOSMiniPlayerBar(presentation: .legacyOverlay)
+                            .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
+                            .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
                     }
                 }
             }
@@ -255,65 +244,16 @@ struct BilibiliView: View {
 
     private func play(_ video: BilibiliVideo) async {
         do {
-            let detailed = video.parts.isEmpty
-                ? try await BilibiliIOSAPI.shared.video(bvid: video.bvid)
-                : video
+            var detailed = try await BilibiliIOSAPI.shared.video(bvid: video.bvid)
+            detailed.requestedPage = video.requestedPage
             guard let part = detailed.parts.first(where: { $0.page == video.requestedPage })
                     ?? detailed.parts.first else {
                 throw BilibiliAPIError.invalidVideo
             }
-            try playback.play(video: detailed, part: part)
+            try BilibiliPlaybackController.shared.play(video: detailed, part: part)
         } catch {
             model.errorMessage = error.localizedDescription
         }
-    }
-}
-
-struct BilibiliMiniPlayer: View {
-    @ObservedObject var playback: BilibiliPlaybackController
-
-    var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: "waveform")
-                .foregroundStyle(.tint)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(playback.videoTitle).font(.caption.weight(.semibold)).lineLimit(1)
-                Text(playback.partTitle).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-            Button(action: playback.toggle) {
-                Image(systemName: playback.isPlaying ? "pause.fill" : "play.fill")
-                    .frame(width: 40, height: 40)
-            }
-            .accessibilityLabel(playback.isPlaying ? "暂停" : "播放")
-        }
-        .padding(.horizontal, 12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
-    }
-}
-
-private struct BilibiliVideoRow: View {
-    let video: BilibiliVideo
-
-    var body: some View {
-        HStack(spacing: 12) {
-            AsyncImage(url: video.coverURL) { image in
-                image.resizable().scaledToFill()
-            } placeholder: {
-                RoundedRectangle(cornerRadius: 8).fill(.quaternary)
-            }
-            .frame(width: 104, height: 68)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(video.title).font(.subheadline.weight(.medium)).lineLimit(2)
-                Text(video.uploader.isEmpty ? video.bvid : "\(video.uploader) · \(video.bvid)")
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            Spacer(minLength: 0)
-        }
-        .contentShape(Rectangle())
-        .padding(.vertical, 4)
     }
 }
 
@@ -360,7 +300,7 @@ struct BilibiliQRLoginView: View {
             error = nil
             status = "请使用哔哩哔哩 App 扫码并确认"
             while !Task.isCancelled {
-                try await Task.sleep(for: .seconds(3))
+                try await Task.sleep(for: .seconds(1.8))
                 switch try await BilibiliIOSAPI.shared.pollQR(code.key) {
                 case .waiting:
                     status = "等待扫码"
@@ -398,7 +338,6 @@ private struct BilibiliVideoDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @State private var video: BilibiliVideo
     @State private var selectedPart: BilibiliVideo.Part?
-    @ObservedObject private var playback = BilibiliPlaybackController.shared
     @State private var comments: [BilibiliComment] = []
     @State private var chapters: [BilibiliChapter] = []
     @State private var subtitles: [(String, String)] = []
@@ -429,19 +368,6 @@ private struct BilibiliVideoDetailView: View {
                         Text(video.title).font(.headline)
                         Text(video.uploader).font(.subheadline).foregroundStyle(.secondary)
                         if !video.description.isEmpty { Text(video.description).font(.caption) }
-                        if playback.hasBilibiliTrack {
-                            HStack {
-                                Button {
-                                    playback.toggle()
-                                } label: {
-                                    Label(playback.isPlaying ? "暂停" : "播放",
-                                          systemImage: playback.isPlaying ? "pause.fill" : "play.fill")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                Text(selectedPart?.title ?? "")
-                                    .font(.caption).lineLimit(1)
-                            }
-                        }
                     }
                     .padding(.vertical, 4)
                 }
@@ -633,6 +559,13 @@ private struct BilibiliVideoDetailView: View {
                     if BilibiliIOSAPI.shared.isLoggedIn { folders = try await BilibiliIOSAPI.shared.favoriteFolders() }
                 } catch { self.error = error.localizedDescription }
             }
+            .safeAreaInset(edge: .bottom) {
+                if PlayerService.shared.hasCurrentTrack {
+                    IOSMiniPlayerBar(presentation: .legacyOverlay)
+                        .frame(height: Theme.Layout.FloatingChrome.miniPlayerHeight)
+                        .padding(.horizontal, Theme.Layout.FloatingChrome.horizontalMargin)
+                }
+            }
         }
     }
 
@@ -640,7 +573,7 @@ private struct BilibiliVideoDetailView: View {
         isLoading = true
         defer { isLoading = false }
         do {
-            try playback.play(video: video, part: part)
+            try BilibiliPlaybackController.shared.play(video: video, part: part)
             selectedPart = part
         } catch { self.error = error.localizedDescription }
     }

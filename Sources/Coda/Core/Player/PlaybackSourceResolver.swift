@@ -107,7 +107,9 @@ enum PlaybackSourceResolver {
             #if os(iOS)
             if track.platformSong?.source == .bilibili,
                let reference = track.platformSong?.bilibili {
-                let url = try await BilibiliIOSAPI.shared.audioURL(bvid: reference.bvid, cid: reference.cid)
+                let url = try await BilibiliIOSAPI.shared.audioURL(
+                    bvid: reference.bvid, cid: reference.cid, duration: track.duration
+                )
                 let data = try PlatformMusicAPI.decode(SongURLData.self, [
                     "id": track.id,
                     "url": url.absoluteString,

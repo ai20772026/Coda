@@ -13,11 +13,6 @@ struct SettingsView: View {
     @StateObject private var fileImporter = FilePicker()
     #if os(iOS)
     @ObservedObject private var bilibiliSyncService = SyncService.shared
-    @State private var showBilibiliLogin = false
-    @State private var showBilibiliBrowser = false
-    @State private var confirmBilibiliLogout = false
-    @State private var bilibiliAccountName: String?
-    @State private var bilibiliAccountError: String?
     /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
     @State private var editMode: EditMode = .inactive
     #endif
@@ -45,9 +40,6 @@ struct SettingsView: View {
         Form {
             Group {
                 MusicAccountsSection(presentation: accountsPresentation)
-                #if os(iOS)
-                bilibiliAccountsSection
-                #endif
                 #if os(macOS)
 
                 AutoMixSettingsSection()
@@ -120,7 +112,16 @@ struct SettingsView: View {
         .pageFormStyle()
         .nativeTabBarScrolling()
         // Host presentations on the Form, never on a Section: iOS dismisses them when the List re-renders.
-        .modifier(MusicAccountsPresenter(presentation: accountsPresentation))
+        .modifier(MusicAccountsPresenter(presentation: accountsPresentation, onBilibiliLogin: {
+            #if os(iOS)
+            Task {
+                await refreshBilibiliAccount()
+                if bilibiliSyncService.enabled && bilibiliSyncService.connected {
+                    await bilibiliSyncService.synchronizeNow(publishing: [.bilibiliLogin])
+                }
+            }
+            #endif
+        }))
         .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
         .filePickerHost(fileImporter)
         #if os(iOS)
@@ -131,30 +132,18 @@ struct SettingsView: View {
                           automaticLimitMB: $automaticCacheLimitMB)
         .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
         #if os(iOS)
-        .sheet(isPresented: $showBilibiliLogin) {
-            BilibiliQRLoginView {
-                Task {
-                    await refreshBilibiliAccount()
-                    if bilibiliSyncService.enabled && bilibiliSyncService.connected {
-                        await bilibiliSyncService.synchronizeNow(publishing: [.bilibiliLogin])
-                    }
-                }
-            }
-        }
-        .sheet(isPresented: $showBilibiliBrowser) { BilibiliView() }
-        .alert("退出哔哩哔哩账号？", isPresented: $confirmBilibiliLogout) {
+        .alert("退出哔哩哔哩账号？", isPresented: $accountsPresentation.confirmBilibiliLogout) {
             Button("退出", role: .destructive) {
                 do {
                     try BilibiliIOSAPI.shared.logout()
-                    bilibiliAccountName = nil
-                    bilibiliAccountError = nil
+                    accountsPresentation.bilibiliAccountName = nil
                     Task {
                         if bilibiliSyncService.enabled && bilibiliSyncService.connected {
                             await bilibiliSyncService.synchronizeNow(publishing: [.bilibiliLogin])
                         }
                     }
                 } catch {
-                    bilibiliAccountError = error.localizedDescription
+                    accountsPresentation.errorMessage = error.localizedDescription
                 }
             }
             Button("取消", role: .cancel) {}
@@ -170,75 +159,18 @@ struct SettingsView: View {
     }
 
     #if os(iOS)
-    private var bilibiliAccountsSection: some View {
-        Section("哔哩哔哩") {
-            HStack {
-                Label("账号", systemImage: "play.rectangle")
-                Spacer()
-                Text(bilibiliAccountName ?? (BilibiliIOSAPI.shared.isLoggedIn ? "已登录" : "未登录"))
-                    .foregroundStyle(.secondary)
-            }
-
-            if let bilibiliAccountError {
-                Text(bilibiliAccountError)
-                    .font(Theme.Typography.caption)
-                    .foregroundStyle(.red)
-            }
-
-            if BilibiliIOSAPI.shared.isLoggedIn {
-                Button(role: .destructive) {
-                    confirmBilibiliLogout = true
-                } label: {
-                    Label("退出登录", systemImage: "rectangle.portrait.and.arrow.right")
-                }
-            } else {
-                Button {
-                    showBilibiliLogin = true
-                } label: {
-                    Label("扫码登录", systemImage: "qrcode")
-                }
-                if bilibiliSyncService.enabled, bilibiliSyncService.connected,
-                   !bilibiliSyncService.bilibiliLogins.isEmpty {
-                    Menu {
-                        ForEach(bilibiliSyncService.bilibiliLogins, id: \.revision) { record in
-                            if let login = record.payload {
-                                Button("\(login.nickname) · \(login.accountID)") {
-                                    Task {
-                                        do {
-                                            try await bilibiliSyncService.importBilibiliLogin(record)
-                                            await refreshBilibiliAccount()
-                                        } catch {
-                                            bilibiliAccountError = error.localizedDescription
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    } label: {
-                        Label("恢复登录", systemImage: "arrow.clockwise.icloud")
-                    }
-                }
-            }
-
-            Button {
-                showBilibiliBrowser = true
-            } label: {
-                Label("打开哔哩哔哩", systemImage: "play.rectangle.fill")
-            }
-        }
-    }
-
     @MainActor
     private func refreshBilibiliAccount() async {
         guard BilibiliIOSAPI.shared.isLoggedIn else {
-            bilibiliAccountName = nil
+            accountsPresentation.bilibiliAccountName = nil
+            accountsPresentation.errorMessage = nil
             return
         }
         do {
-            bilibiliAccountName = try await BilibiliIOSAPI.shared.verifiedLogin()?.nickname
-            bilibiliAccountError = nil
+            accountsPresentation.bilibiliAccountName = try await BilibiliIOSAPI.shared.verifiedLogin()?.nickname
+            accountsPresentation.errorMessage = nil
         } catch {
-            bilibiliAccountError = error.localizedDescription
+            accountsPresentation.errorMessage = error.localizedDescription
         }
     }
     #endif
