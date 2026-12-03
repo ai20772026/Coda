@@ -159,7 +159,9 @@ final class BilibiliIOSAPI {
         let result = try await passportRequest("/x/passport-login/web/qrcode/generate")
         guard let data = result["data"] as? [String: Any],
               let text = data["url"] as? String, let url = URL(string: text),
-              url.scheme == "https", url.host == "passport.bilibili.com",
+              url.scheme?.lowercased() == "https",
+              ["account.bilibili.com", "passport.bilibili.com"].contains(url.host?.lowercased() ?? ""),
+              url.user == nil, url.password == nil, url.port == nil,
               let key = data["qrcode_key"] as? String, !key.isEmpty else {
             throw BilibiliAPIError.invalidLoginResponse(200)
         }
