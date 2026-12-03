@@ -420,7 +420,15 @@ final class BilibiliIOSAPI {
         }
         let result = try await request("/x/v3/fav/folder/created/list-all",
                                        query: [("up_mid", "\(profile.accountID)")])
-        guard let folders = (result["data"] as? [String: Any])?["list"] as? [[String: Any]] else {
+        guard let data = result["data"] as? [String: Any] else {
+            throw BilibiliAPIError.invalidResponse
+        }
+        let folders: [[String: Any]]
+        if let list = data["list"] as? [[String: Any]] {
+            folders = list
+        } else if data["list"] == nil || data["list"] is NSNull {
+            folders = []
+        } else {
             throw BilibiliAPIError.invalidResponse
         }
         return folders.compactMap { folder in
@@ -486,7 +494,9 @@ final class BilibiliIOSAPI {
 
     func defaultFavoriteFolder() async throws -> BilibiliFavoriteFolder {
         let folders = try await favoriteFolders()
-        guard let first = folders.first else { throw BilibiliAPIError.invalidResponse }
+        guard let first = folders.first else {
+            throw BilibiliAPIError.api(-1, "账号尚无可用收藏夹，请先创建收藏夹")
+        }
         let accountID = try await verifiedLogin()?.accountID
         if let accountID, let defaultFolder = folders.first(where: { $0.id == accountID }) {
             return defaultFolder
@@ -546,33 +556,7 @@ final class BilibiliIOSAPI {
             ("rid", "\(aid)"), ("type", "2"),
         ])
         guard let data = result["data"] else { throw BilibiliAPIError.invalidResponse }
-        if let object = data as? [String: Any] {
-            if let state = Self.int64(object["\(folderID)"]) { return state > 0 }
-            if let match = object["\(folderID)"] as? [String: Any],
-               let state = Self.int64(match["fav_state"] ?? match["favState"] ?? match["state"]) {
-                return state > 0
-            }
-            if Self.int64(object["id"] ?? object["media_id"] ?? object["mediaId"]) == folderID,
-               let state = Self.int64(object["fav_state"] ?? object["favState"] ?? object["state"]) {
-                return state > 0
-            }
-        }
-        let folders: [[String: Any]]?
-        if let list = data as? [[String: Any]] {
-            folders = list
-        } else if let object = data as? [String: Any] {
-            folders = object["list"] as? [[String: Any]]
-        } else {
-            folders = nil
-        }
-        guard let folders else { throw BilibiliAPIError.invalidResponse }
-        guard let folder = folders.first(where: {
-            Self.int64($0["id"] ?? $0["media_id"] ?? $0["mediaId"]) == folderID
-        }) else { return false }
-        guard let state = Self.int64(folder["fav_state"] ?? folder["favState"] ?? folder["state"]) else {
-            throw BilibiliAPIError.invalidResponse
-        }
-        return state > 0
+        return try Self.favoriteState(from: data, folderID: folderID)
     }
 
     func setFavorite(folderID: Int64, aid: Int64, add: Bool) async throws {
@@ -1140,6 +1124,75 @@ final class BilibiliIOSAPI {
         if let number = value as? NSNumber { return number.int64Value }
         if let text = value as? String { return Int64(text) }
         return nil
+    }
+
+    static func favoriteState(from data: Any, folderID: Int64) throws -> Bool {
+        if let object = data as? [String: Any] {
+            if let value = object["\(folderID)"] {
+                if let state = int64(value) { return state > 0 }
+                if let nested = value as? [String: Any] {
+                    return try favoriteStateValue(in: nested)
+                }
+                throw BilibiliAPIError.invalidResponse
+            }
+
+            if let id = int64(object["id"] ?? object["fid"] ?? object["folder_id"]
+                ?? object["folderId"] ?? object["media_id"] ?? object["mediaId"]),
+               id == folderID {
+                return try favoriteStateValue(in: object)
+            }
+
+            if ["fav_state", "favState", "state", "favoured", "favorited",
+                "is_fav", "is_favorite", "isFavorited"].contains(where: { object[$0] != nil }) {
+                return try favoriteStateValue(in: object)
+            }
+
+            for key in ["list", "medias"] {
+                guard let rawList = object[key] else { continue }
+                if rawList is NSNull { return false }
+                guard let list = rawList as? [[String: Any]] else {
+                    throw BilibiliAPIError.invalidResponse
+                }
+                for item in list {
+                    if let state = try favoriteState(in: item, folderID: folderID) {
+                        return state
+                    }
+                }
+                return false
+            }
+
+            if object.isEmpty || object.keys.allSatisfy({ Int64($0) != nil }) {
+                return false
+            }
+        } else if let list = data as? [[String: Any]] {
+            for item in list {
+                if let state = try favoriteState(in: item, folderID: folderID) {
+                    return state
+                }
+            }
+            return false
+        } else if let state = int64(data) {
+            return state > 0
+        }
+        throw BilibiliAPIError.invalidResponse
+    }
+
+    private static func favoriteState(in item: [String: Any], folderID: Int64) throws -> Bool? {
+        guard int64(item["id"] ?? item["fid"] ?? item["folder_id"] ?? item["folderId"]
+            ?? item["media_id"] ?? item["mediaId"]) == folderID else {
+            return nil
+        }
+        return try favoriteStateValue(in: item)
+    }
+
+    private static func favoriteStateValue(in object: [String: Any]) throws -> Bool {
+        for key in ["fav_state", "favState", "state", "favoured", "favorited",
+                    "is_fav", "is_favorite", "isFavorited"] {
+            guard let value = object[key] else { continue }
+            guard let state = int64(value) else { throw BilibiliAPIError.invalidResponse }
+            return state > 0
+        }
+        throw BilibiliAPIError.invalidResponse
     }
 
     private static func webURL(_ value: Any?) -> URL? {
