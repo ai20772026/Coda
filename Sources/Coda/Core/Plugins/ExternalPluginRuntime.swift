@@ -501,8 +501,10 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
             get userVariables() { return this.getUserVariables(); }
           };
           const process = { platform: "\(platform)", version: "1.0.0", env: env };
+          \(musicFreeAxios)
           const require = function(name) {
             if (name === "url") return { URL: URL, URLSearchParams: URLSearchParams };
+            if (name === "axios") return axios;
             throw new Error("MusicFree require is not available: " + name);
           };
           (function(require, __musicfree_require, module, exports, console, env, URL, process) {
@@ -512,6 +514,159 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         })();
         """
     }
+
+    private static let musicFreeAxios = #"""
+    const makeAxios = function(initialDefaults) {
+      const defaults = Object.assign({ headers: { common: {} } }, initialDefaults || {});
+      defaults.headers = Object.assign({ common: {} }, defaults.headers || {});
+      const mergeConfig = function(base, config) {
+        const merged = Object.assign({}, base || {}, config || {});
+        merged.headers = Object.assign({}, (base || {}).headers || {}, (config || {}).headers || {});
+        return merged;
+      };
+      const instance = function(config, options) { return request(config, options); };
+      const request = async function(config, options) {
+        if (typeof config === "string") {
+          config = Object.assign({}, options || {}, { url: config });
+        }
+        config = mergeConfig(defaults, config || {});
+        const method = String(config.method || "get").toLowerCase();
+        const address = String(config.url || "");
+        if (!address) throw new Error("axios: request URL is required");
+
+        let target = address;
+        if (config.baseURL && !/^[a-z][a-z0-9+.-]*:/i.test(target)) {
+          target = String(config.baseURL).replace(/\/+$/, "") + "/" + target.replace(/^\/+/, "");
+        }
+        if (config.params) {
+          let query;
+          if (typeof config.paramsSerializer === "function") {
+            query = config.paramsSerializer(config.params);
+          } else if (config.paramsSerializer && typeof config.paramsSerializer.serialize === "function") {
+            query = config.paramsSerializer.serialize(config.params);
+          } else if (config.params instanceof URLSearchParams) {
+            query = config.params.toString();
+          } else {
+            const params = new URLSearchParams();
+            Object.keys(config.params).forEach(function(key) {
+              const value = config.params[key];
+              if (value === undefined || value === null) return;
+              const values = Array.isArray(value) ? value : [value];
+              values.forEach(function(item) {
+                const normalized = item instanceof Date ? item.toISOString()
+                  : (item && typeof item === "object" ? JSON.stringify(item) : String(item));
+                params.append(Array.isArray(value) ? key + "[]" : key, normalized);
+              });
+            });
+            query = params.toString();
+          }
+          if (query) {
+            const hashIndex = target.indexOf("#");
+            const hash = hashIndex < 0 ? "" : target.slice(hashIndex);
+            if (hashIndex >= 0) target = target.slice(0, hashIndex);
+            target += (target.indexOf("?") < 0 ? "?" : "&") + query;
+            target += hash;
+          }
+        }
+
+        const headers = {};
+        const headerModes = ["common", method];
+        const reservedHeaderModes = ["common", "get", "post", "put", "patch", "delete", "head", "options"];
+        [defaults.headers, config.headers].forEach(function(source) {
+          if (!source) return;
+          headerModes.forEach(function(mode) {
+            if (source[mode] && typeof source[mode] === "object") {
+              Object.assign(headers, source[mode]);
+            }
+          });
+          Object.keys(source).forEach(function(key) {
+            if (reservedHeaderModes.indexOf(key.toLowerCase()) < 0) headers[key] = source[key];
+          });
+        });
+
+        let body;
+        if (config.data !== undefined && config.data !== null) {
+          if (typeof config.data === "string") {
+            body = config.data;
+          } else if (config.data instanceof URLSearchParams) {
+            body = config.data.toString();
+            if (!Object.keys(headers).some(function(key) { return key.toLowerCase() === "content-type"; })) {
+              headers["Content-Type"] = "application/x-www-form-urlencoded;charset=utf-8";
+            }
+          } else {
+            body = JSON.stringify(config.data);
+            if (!Object.keys(headers).some(function(key) { return key.toLowerCase() === "content-type"; })) {
+              headers["Content-Type"] = "application/json";
+            }
+          }
+        }
+
+        let raw;
+        try {
+          raw = await globalThis.fetch(target, {
+            method: method.toUpperCase(),
+            headers: headers,
+            body: body,
+            timeout: config.timeout
+          });
+        } catch (cause) {
+          const error = new Error(cause && cause.message || String(cause));
+          error.config = config;
+          error.isAxiosError = true;
+          error.cause = cause;
+          throw error;
+        }
+
+        const text = await raw.text();
+        let data = text;
+        if (config.responseType !== "text" && text) {
+          try { data = JSON.parse(text); } catch (_) {}
+        }
+        const responseHeaders = Object.assign({}, raw.headers && raw.headers.values || {});
+        const response = {
+          data: data,
+          status: raw.status,
+          statusText: raw.statusText,
+          headers: responseHeaders,
+          config: config,
+          request: null
+        };
+        const validateStatus = config.validateStatus || function(status) {
+          return status >= 200 && status < 300;
+        };
+        if (validateStatus && !validateStatus(response.status)) {
+          const error = new Error("Request failed with status code " + response.status);
+          error.config = config;
+          error.request = null;
+          error.response = response;
+          error.isAxiosError = true;
+          throw error;
+        }
+        return response;
+      };
+      instance.request = request;
+      ["get", "delete", "head", "options"].forEach(function(verb) {
+        instance[verb] = function(url, config) {
+          return request(Object.assign({}, config || {}, { url: url, method: verb }));
+        };
+      });
+      ["post", "put", "patch"].forEach(function(verb) {
+        instance[verb] = function(url, data, config) {
+          return request(Object.assign({}, config || {}, { url: url, method: verb, data: data }));
+        };
+      });
+      instance.create = function(config) { return makeAxios(mergeConfig(defaults, config || {})); };
+      instance.all = function(values) { return Promise.all(values); };
+      instance.spread = function(callback) {
+        return function(values) { return callback.apply(null, values); };
+      };
+      instance.isAxiosError = function(error) { return !!(error && error.isAxiosError); };
+      instance.defaults = defaults;
+      instance.default = instance;
+      return instance;
+    };
+    const axios = makeAxios({});
+    """#
 
     private static func myGoModule(_ source: String) -> (source: String, exports: String)? {
         var source = source
