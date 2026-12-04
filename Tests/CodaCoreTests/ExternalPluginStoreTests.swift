@@ -314,6 +314,42 @@ struct ExternalPluginStoreTests {
         #expect(track.externalPlugin?.remoteID == "axios-song")
     }
 
+    @Test @MainActor func loadsMusicFreePluginsUsingCheerioAndHeRequires() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ExternalPluginStore(kind: .musicFree, fileURL: file)
+        let script = """
+        const cheerio = require("cheerio");
+        const he = require("he");
+        module.exports = {
+          async search(query) {
+            const html = '<ul class="songs"><li class="song"><a href="/music/1">One &amp; Two</a></li></ul>';
+            const $ = cheerio.load(html);
+            const tracks = [];
+            $(".song").each(function(index, element) {
+              const row = $(element);
+              tracks.push({
+                id: row.find("a").attr("href"),
+                name: row.find("a").text(),
+                artist: he.decode("Tom &amp; Jerry"),
+                album: "Album",
+                duration: 180
+              });
+            });
+            return { data: tracks, isEnd: true };
+          }
+        };
+        """
+        try store.importMusicFree(Data(script.utf8), fileName: "html-plugin.js")
+
+        let pages = await store.searchSongs("One", limit: 20, offset: 0)
+        let track = try #require(pages.first?.tracks.first)
+        #expect(track.name == "One & Two")
+        #expect(track.artistNames == "Tom & Jerry")
+        #expect(track.externalPlugin?.remoteID == "/music/1")
+    }
+
     @Test @MainActor func searchesAndLoadsPluginCatalogDetailsAndLyrics() async throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("external-plugins-\(UUID().uuidString).json")

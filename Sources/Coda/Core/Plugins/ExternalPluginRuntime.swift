@@ -501,10 +501,13 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
             get userVariables() { return this.getUserVariables(); }
           };
           const process = { platform: "\(platform)", version: "1.0.0", env: env };
+          \(musicFreeHTMLCompatibility)
           \(musicFreeAxios)
           const require = function(name) {
             if (name === "url") return { URL: URL, URLSearchParams: URLSearchParams };
             if (name === "axios") return axios;
+            if (name === "cheerio") return cheerio;
+            if (name === "he") return he;
             throw new Error("MusicFree require is not available: " + name);
           };
           (function(require, __musicfree_require, module, exports, console, env, URL, process) {
@@ -514,6 +517,484 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         })();
         """
     }
+
+    private static let musicFreeHTMLCompatibility = #"""
+    const htmlEntities = {
+      amp: "&", apos: "'", bull: "\u2022", cent: "\u00a2", copy: "\u00a9",
+      deg: "\u00b0", divide: "\u00f7", emsp: "\u2003", ensp: "\u2002",
+      euro: "\u20ac", gt: ">", hellip: "\u2026", laquo: "\u00ab",
+      ldquo: "\u201c", lsquo: "\u2018", lt: "<", mdash: "\u2014",
+      micro: "\u00b5", middot: "\u00b7", nbsp: "\u00a0", ndash: "\u2013",
+      para: "\u00b6", pound: "\u00a3", quot: "\"", raquo: "\u00bb",
+      rdquo: "\u201d", reg: "\u00ae", rsquo: "\u2019", sect: "\u00a7",
+      trade: "\u2122", yen: "\u00a5"
+    };
+    const decodeHTML = function(value) {
+      return String(value == null ? "" : value).replace(
+        /&(#(?:x[0-9a-f]+|[0-9]+)|[a-z][a-z0-9]+);?/gi,
+        function(entity, name) {
+          if (name.charAt(0) === "#") {
+            const hex = name.charAt(1).toLowerCase() === "x";
+            const code = parseInt(name.slice(hex ? 2 : 1), hex ? 16 : 10);
+            if (!code || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return "\ufffd";
+            if (code <= 0xffff) return String.fromCharCode(code);
+            const point = code - 0x10000;
+            return String.fromCharCode(0xd800 + (point >> 10), 0xdc00 + (point & 0x3ff));
+          }
+          const decoded = htmlEntities[name.toLowerCase()];
+          return decoded === undefined ? entity : decoded;
+        }
+      );
+    };
+    const escapeHTML = function(value) {
+      return String(value == null ? "" : value).replace(/[&<>"']/g, function(character) {
+        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#x27;" }[character];
+      });
+    };
+    const he = {
+      decode: decodeHTML,
+      decodeStrict: decodeHTML,
+      unescape: decodeHTML,
+      encode: escapeHTML,
+      escape: escapeHTML
+    };
+    he.default = he;
+
+    const voidElements = {
+      area: true, base: true, br: true, col: true, embed: true, hr: true,
+      img: true, input: true, link: true, meta: true, param: true,
+      source: true, track: true, wbr: true
+    };
+    const makeNode = function(type, name, data, attribs) {
+      return { type: type, name: name || "", data: data || "", attribs: attribs || {},
+        children: [], parent: null };
+    };
+    const appendNode = function(parent, child) {
+      child.parent = parent;
+      parent.children.push(child);
+    };
+    const parseHTML = function(markup) {
+      const root = makeNode("root", "root");
+      const stack = [root];
+      const input = String(markup == null ? "" : markup);
+      const tokens = /<!--[\s\S]*?-->|<![^>]*>|<\/?[a-zA-Z][^>]*>|[^<]+|</g;
+      let match;
+      while ((match = tokens.exec(input))) {
+        const token = match[0];
+        if (token.slice(0, 4) === "<!--" || /^<!/i.test(token)) continue;
+        if (/^<\//.test(token)) {
+          const close = token.match(/^<\/\s*([^\s>]+)/);
+          if (close) {
+            for (let index = stack.length - 1; index > 0; index--) {
+              if (stack[index].name === close[1].toLowerCase()) {
+                stack.length = index;
+                break;
+              }
+            }
+          }
+          continue;
+        }
+        if (token.charAt(0) === "<" && /^<[a-zA-Z]/.test(token)) {
+          const opening = token.match(/^<\s*([^\s/>]+)/);
+          if (!opening) continue;
+          const name = opening[1].toLowerCase();
+          const node = makeNode("tag", name, "", {});
+          const attributes = token.slice(opening[0].length, token.length - 1);
+          const attributePattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+          let attribute;
+          while ((attribute = attributePattern.exec(attributes))) {
+            const key = attribute[1].toLowerCase();
+            node.attribs[key] = decodeHTML(attribute[2] ?? attribute[3] ?? attribute[4] ?? "");
+          }
+          appendNode(stack[stack.length - 1], node);
+          if (!voidElements[name] && !/\/\s*>$/.test(token)) {
+            if (name === "script" || name === "style") {
+              const closePattern = new RegExp("</\\s*" + name + "\\s*>", "ig");
+              closePattern.lastIndex = tokens.lastIndex;
+              const close = closePattern.exec(input);
+              const end = close ? close.index : input.length;
+              if (end > tokens.lastIndex) {
+                appendNode(node, makeNode("text", "", input.slice(tokens.lastIndex, end)));
+              }
+              tokens.lastIndex = close ? close.index : input.length;
+            } else {
+              stack.push(node);
+            }
+          }
+          continue;
+        }
+        appendNode(stack[stack.length - 1], makeNode("text", "", decodeHTML(token)));
+      }
+      return root;
+    };
+    const nodeText = function(node) {
+      if (!node) return "";
+      if (node.type === "text") return node.data;
+      return node.children.map(nodeText).join("");
+    };
+    const escapeAttribute = function(value) {
+      return escapeHTML(value).replace(/`/g, "&#x60;");
+    };
+    const serializeNode = function(node) {
+      if (node.type === "text") return escapeHTML(node.data);
+      if (node.type === "root") return node.children.map(serializeNode).join("");
+      const attributes = Object.keys(node.attribs).map(function(key) {
+        return " " + key + "=\"" + escapeAttribute(node.attribs[key]) + "\"";
+      }).join("");
+      const opening = "<" + node.name + attributes + ">";
+      if (voidElements[node.name]) return opening;
+      return opening + node.children.map(serializeNode).join("") + "</" + node.name + ">";
+    };
+    const descendants = function(node) {
+      const found = [];
+      (node && node.children || []).forEach(function(child) {
+        if (child.type === "tag") found.push(child);
+        found.push.apply(found, descendants(child));
+      });
+      return found;
+    };
+    const splitOutside = function(value, separator) {
+      const parts = [];
+      let start = 0, quote = "", square = 0, round = 0;
+      for (let index = 0; index < value.length; index++) {
+        const character = value.charAt(index);
+        if (quote) {
+          if (character === quote && value.charAt(index - 1) !== "\\") quote = "";
+        } else if (character === "\"" || character === "'") quote = character;
+        else if (character === "[") square++;
+        else if (character === "]") square--;
+        else if (character === "(") round++;
+        else if (character === ")") round--;
+        else if (character === separator && square === 0 && round === 0) {
+          parts.push(value.slice(start, index));
+          start = index + 1;
+        }
+      }
+      parts.push(value.slice(start));
+      return parts;
+    };
+    const selectorParts = function(group) {
+      const parts = [];
+      let token = "", relation = null, quote = "", square = 0, round = 0;
+      const flush = function() {
+        if (!token.trim()) return;
+        parts.push({ selector: token.trim(), relation: parts.length ? (relation || " ") : null });
+        token = "";
+        relation = null;
+      };
+      for (let index = 0; index < group.length; index++) {
+        const character = group.charAt(index);
+        if (quote) {
+          token += character;
+          if (character === quote && group.charAt(index - 1) !== "\\") quote = "";
+        } else if (character === "\"" || character === "'") {
+          quote = character;
+          token += character;
+        } else if (character === "[" || character === "(") {
+          if (character === "[") square++; else round++;
+          token += character;
+        } else if (character === "]" || character === ")") {
+          if (character === "]") square--; else round--;
+          token += character;
+        } else if (square === 0 && round === 0 && character === ">") {
+          flush();
+          relation = ">";
+        } else if (square === 0 && round === 0 && /\s/.test(character)) {
+          flush();
+          if (parts.length && relation == null) relation = " ";
+        } else {
+          token += character;
+        }
+      }
+      flush();
+      return parts;
+    };
+    const applyPositions = function(nodes, positions) {
+      positions.forEach(function(position) {
+        if (position === "first") nodes = nodes.slice(0, 1);
+        else if (position === "last") nodes = nodes.slice(-1);
+        else {
+          let index = parseInt(position, 10);
+          if (index < 0) index = nodes.length + index;
+          nodes = index >= 0 && index < nodes.length ? [nodes[index]] : [];
+        }
+      });
+      return nodes;
+    };
+    const matchesSimple = function(node, selector) {
+      if (!node || node.type !== "tag") return false;
+      let value = selector;
+      const positions = [];
+      value = value.replace(/:(first|last|eq)(?:\(\s*(-?\d+)\s*\))?(?![\w-])/g,
+        function(_, kind, index) { positions.push(kind === "eq" ? index : kind); return ""; });
+      if (positions.length) return false;
+      const tag = value.match(/^([a-zA-Z][\w-]*|\*)/);
+      if (tag) {
+        if (tag[1] !== "*" && node.name !== tag[1].toLowerCase()) return false;
+        value = value.slice(tag[0].length);
+      }
+      while (value.length) {
+        let match;
+        if ((match = value.match(/^#([\w-]+)/))) {
+          if (node.attribs.id !== match[1]) return false;
+        } else if ((match = value.match(/^\.([\w-]+)/))) {
+          if ((node.attribs.class || "").split(/\s+/).indexOf(match[1]) < 0) return false;
+        } else if ((match = value.match(/^\[([^\]]+)\]/))) {
+          const attribute = match[1].match(/^\s*([^\s~|^$*!=]+)\s*(?:(~=|\|=|\^=|\$=|\*=|=)\s*(['"]?)(.*?)\3)?\s*$/);
+          if (!attribute) return false;
+          const actual = node.attribs[attribute[1].toLowerCase()];
+          if (actual === undefined) return false;
+          const expected = attribute[4];
+          switch (attribute[2]) {
+          case "=": if (actual !== expected) return false; break;
+          case "~=": if (actual.split(/\s+/).indexOf(expected) < 0) return false; break;
+          case "|=": if (actual !== expected && actual.indexOf(expected + "-") !== 0) return false; break;
+          case "^=": if (actual.indexOf(expected) !== 0) return false; break;
+          case "$=": if (actual.slice(-expected.length) !== expected) return false; break;
+          case "*=": if (actual.indexOf(expected) < 0) return false; break;
+          }
+        } else if ((match = value.match(/^:contains\((['"]?)(.*?)\1\)/))) {
+          if (nodeText(node).indexOf(decodeHTML(match[2])) < 0) return false;
+        } else if ((match = value.match(/^:not\(([^()]*)\)/))) {
+          if (matchesSimple(node, match[1])) return false;
+        } else if ((match = value.match(/^:nth-child\(([^)]+)\)/))) {
+          const siblings = node.parent ? node.parent.children.filter(function(child) { return child.type === "tag"; }) : [];
+          const index = siblings.indexOf(node) + 1;
+          const nth = match[1].trim().toLowerCase();
+          if (nth === "odd" ? index % 2 !== 1 : nth === "even" ? index % 2 !== 0 : index !== parseInt(nth, 10)) return false;
+        } else if ((match = value.match(/^:(first-child|last-child|checked|selected|empty|root)\b/))) {
+          const pseudo = match[1];
+          if (pseudo === "root" && node.name !== "html") return false;
+          if (pseudo === "checked" && node.attribs.checked === undefined) return false;
+          if (pseudo === "selected" && node.attribs.selected === undefined) return false;
+          if (pseudo === "empty" && (node.children.some(function(child) {
+            return child.type === "tag" || (child.type === "text" && child.data.length > 0);
+          }))) return false;
+          if (pseudo === "first-child" || pseudo === "last-child") {
+            const siblings = node.parent ? node.parent.children.filter(function(child) { return child.type === "tag"; }) : [];
+            if (pseudo === "first-child" ? siblings[0] !== node : siblings[siblings.length - 1] !== node) return false;
+          }
+        } else {
+          return false;
+        }
+        value = value.slice(match[0].length);
+      }
+      return true;
+    };
+    const queryGroup = function(roots, group) {
+      const parts = selectorParts(group);
+      if (!parts.length) return [];
+      let current = [];
+      parts.forEach(function(part, index) {
+        let candidates = [];
+        if (index === 0) {
+          roots.forEach(function(root) { candidates.push.apply(candidates, descendants(root)); });
+        } else {
+          current.forEach(function(node) {
+            if (part.relation === ">") {
+              candidates.push.apply(candidates, node.children.filter(function(child) { return child.type === "tag"; }));
+            } else {
+              candidates.push.apply(candidates, descendants(node));
+            }
+          });
+        }
+        const positions = [];
+        const simple = part.selector.replace(/:(first|last|eq)(?:\(\s*(-?\d+)\s*\))?(?![\w-])/g,
+          function(_, kind, position) { positions.push(kind === "eq" ? position : kind); return ""; });
+        const seen = [];
+        current = candidates.filter(function(node) {
+          if (seen.indexOf(node) >= 0 || !matchesSimple(node, simple)) return false;
+          seen.push(node);
+          return true;
+        });
+        current = applyPositions(current, positions);
+      });
+      return current;
+    };
+    const querySelector = function(roots, selector) {
+      let found = [];
+      splitOutside(String(selector || ""), ",").forEach(function(group) {
+        found = found.concat(queryGroup(roots, group));
+      });
+      return found.filter(function(node, index) { return found.indexOf(node) === index; });
+    };
+    const collectionPrototype = {
+      get: function(index) {
+        if (index === undefined) return this.nodes.slice();
+        const normalized = index < 0 ? this.nodes.length + index : index;
+        return this.nodes[normalized];
+      },
+      toArray: function() { return this.nodes.slice(); },
+      each: function(callback) {
+        this.nodes.forEach(function(node, index) { callback.call(node, index, node); });
+        return this;
+      },
+      map: function(callback) {
+        const values = this.nodes.map(function(node, index) { return callback.call(node, index, node); });
+        return makeCollection(values, false);
+      },
+      first: function() { return makeCollection(this.nodes.slice(0, 1)); },
+      last: function() { return makeCollection(this.nodes.slice(-1)); },
+      eq: function(index) {
+        const value = this.get(index);
+        return makeCollection(value === undefined ? [] : [value]);
+      },
+      slice: function(start, end) { return makeCollection(this.nodes.slice(start, end)); },
+      find: function(selector) { return makeCollection(querySelector(this.nodes, selector)); },
+      children: function(selector) {
+        let nodes = [];
+        this.nodes.forEach(function(node) {
+          nodes = nodes.concat((node.children || []).filter(function(child) { return child.type === "tag"; }));
+        });
+        nodes = nodes.filter(function(node, index) { return nodes.indexOf(node) === index; });
+        return makeCollection(selector ? nodes.filter(function(node) { return matchesSimple(node, selector); }) : nodes);
+      },
+      parent: function(selector) {
+        let nodes = this.nodes.map(function(node) { return node.parent; }).filter(Boolean);
+        nodes = nodes.filter(function(node, index) { return nodes.indexOf(node) === index; });
+        return makeCollection(selector ? nodes.filter(function(node) { return matchesSimple(node, selector); }) : nodes);
+      },
+      parents: function(selector) {
+        let nodes = [];
+        this.nodes.forEach(function(node) {
+          for (let parent = node.parent; parent && parent.type !== "root"; parent = parent.parent) {
+            if (!selector || matchesSimple(parent, selector)) nodes.push(parent);
+          }
+        });
+        return makeCollection(nodes.filter(function(node, index) { return nodes.indexOf(node) === index; }));
+      },
+      closest: function(selector) {
+        let nodes = [];
+        this.nodes.forEach(function(node) {
+          for (let current = node; current && current.type !== "root"; current = current.parent) {
+            if (matchesSimple(current, selector)) { nodes.push(current); break; }
+          }
+        });
+        return makeCollection(nodes.filter(function(node, index) { return nodes.indexOf(node) === index; }));
+      },
+      filter: function(selector) {
+        const filtered = typeof selector === "function"
+          ? this.nodes.filter(function(node, index) { return selector.call(node, index, node); })
+          : this.nodes.filter(function(node) { return matchesSimple(node, selector); });
+        return makeCollection(filtered);
+      },
+      not: function(selector) {
+        return makeCollection(this.nodes.filter(function(node) { return !matchesSimple(node, selector); }));
+      },
+      is: function(selector) {
+        return this.nodes.some(function(node) { return matchesSimple(node, selector); });
+      },
+      text: function(value) {
+        if (value === undefined) return this.nodes.map(nodeText).join("");
+        return this.each(function() {
+          this.children = [];
+          appendNode(this, makeNode("text", "", String(value)));
+        });
+      },
+      html: function(value) {
+        if (value === undefined) {
+          const node = this.nodes[0];
+          return node ? node.children.map(serializeNode).join("") : null;
+        }
+        return this.each(function() {
+          const fragment = parseHTML(String(value));
+          this.children = [];
+          fragment.children.slice().forEach(function(child) {
+            child.parent = null;
+            appendNode(this, child);
+          }, this);
+        });
+      },
+      attr: function(name, value) {
+        if (name && typeof name === "object") {
+          return this.each(function() { Object.assign(this.attribs, name); });
+        }
+        if (value === undefined) return this.nodes[0] && this.nodes[0].attribs[name];
+        return this.each(function() { this.attribs[name] = String(value); });
+      },
+      removeAttr: function(name) {
+        return this.each(function() { delete this.attribs[name]; });
+      },
+      prop: function(name, value) {
+        if (value !== undefined) return this.attr(name, value);
+        const node = this.nodes[0];
+        if (!node) return undefined;
+        if (name === "tagName" || name === "nodeName") return node.name.toUpperCase();
+        if (name === "textContent" || name === "innerText") return nodeText(node);
+        if (name === "innerHTML") return this.html();
+        return node.attribs[name];
+      },
+      val: function(value) {
+        if (value !== undefined) return this.attr("value", value);
+        const node = this.nodes[0];
+        if (!node) return undefined;
+        if (node.name === "textarea") return nodeText(node);
+        if (node.name === "select") {
+          const selected = this.find("option[selected]").first();
+          return selected.length ? selected.attr("value") || selected.text() : undefined;
+        }
+        return node.attribs.value;
+      },
+      hasClass: function(name) {
+        const node = this.nodes[0];
+        return !!node && (node.attribs.class || "").split(/\s+/).indexOf(name) >= 0;
+      },
+      addClass: function(name) {
+        const additions = String(name).split(/\s+/).filter(Boolean);
+        return this.each(function() {
+          const classes = (this.attribs.class || "").split(/\s+/).filter(Boolean);
+          additions.forEach(function(item) { if (classes.indexOf(item) < 0) classes.push(item); });
+          this.attribs.class = classes.join(" ");
+        });
+      },
+      removeClass: function(name) {
+        const removals = String(name).split(/\s+/);
+        return this.each(function() {
+          this.attribs.class = (this.attribs.class || "").split(/\s+/)
+            .filter(function(item) { return removals.indexOf(item) < 0; }).join(" ");
+        });
+      },
+      remove: function() {
+        return this.each(function() {
+          if (this.parent) this.parent.children = this.parent.children.filter(function(child) { return child !== this; }, this);
+        });
+      }
+    };
+    const makeCollection = function(nodes, filter) {
+      const collection = Object.create(collectionPrototype);
+      collection.nodes = filter === false ? nodes.slice() : nodes.filter(Boolean);
+      collection.length = collection.nodes.length;
+      collection.nodes.forEach(function(node, index) { collection[index] = node; });
+      return collection;
+    };
+    const loadCheerio = function(markup) {
+      const root = parseHTML(markup);
+      const $ = function(selector) {
+        if (selector && selector.nodes) return makeCollection(selector.nodes);
+        if (typeof selector === "string") {
+          return selector.trim().charAt(0) === "<"
+            ? makeCollection(parseHTML(selector).children)
+            : makeCollection(querySelector([root], selector));
+        }
+        if (Array.isArray(selector)) return makeCollection(selector);
+        return makeCollection(selector ? [selector] : []);
+      };
+      $.root = function() { return makeCollection([root]); };
+      $.html = function(value) {
+        if (value === undefined) return serializeNode(root);
+        return value && value.nodes ? value.nodes.map(serializeNode).join("") : serializeNode(value);
+      };
+      $.text = function(value) { return value && value.nodes ? value.nodes.map(nodeText).join("") : nodeText(value); };
+      $.xml = $.html;
+      $.contains = function(container, child) {
+        for (let node = child && child.parent; node; node = node.parent) if (node === container) return true;
+        return false;
+      };
+      return $;
+    };
+    const cheerio = { load: loadCheerio };
+    cheerio.default = cheerio;
+    """#
 
     private static let musicFreeAxios = #"""
     const makeAxios = function(initialDefaults) {
