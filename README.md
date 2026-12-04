@@ -165,6 +165,16 @@
 
 ## 还有更多内容等你探索
 
+## 插件管理与社区商店
+
+在「设置」中可以分别管理 MusicFree 与 MyGo Music 插件：
+
+- **MusicFree**：从本地文件或 HTTPS 链接导入 JavaScript 插件，可启用、更新、删除，并编辑插件声明的用户变量。
+- **MyGo Music**：从 GitHub 仓库安装插件，按 `plugin.json` 展示并编辑插件设置；密码类设置保存在系统 Keychain。更新时保留已有设置。
+- **社区插件商店**：按 MyGo Music 上游约定的 `mygo-music-plugin` GitHub topic 浏览公开仓库，支持关键词搜索、星标排序、分页和一键安装；目录结果缓存一小时。安装前请检查仓库内容并确认信任插件作者。
+
+**当前范围：**Coda 已支持插件导入、管理和设置，但插件 JavaScript 尚未接入应用运行时，因此插件暂时不会参与歌曲搜索、播放或歌词获取。
+
 ## 下载
 
 前往 [Releases](https://github.com/Wow-CaiCai/Coda/releases) 获取最新版本，更新内容见 [CHANGELOG](CHANGELOG.md)。
@@ -213,6 +223,8 @@
 | [NeteaseCloudMusicApiEnhanced/api-enhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)                                                                                                                                                   | 网易云音乐听歌记录上报                  | 使用 |
 | [lucide-icons/lucide](https://github.com/lucide-icons/lucide)                                                                                                                                                                                               | 一些界面图标                            | 使用 |
 | [sparkle-project/Sparkle](https://github.com/sparkle-project/Sparkle)                                                                                                                                                                                       | macOS 自动更新                          | 使用 |
+| [zhuguibiao/MusicFree-ios](https://github.com/zhuguibiao/MusicFree-ios)                                                                                                                                                                                    | MusicFree 插件格式与设置能力参考        | 参考 |
+| [egoist/mygo-music](https://github.com/egoist/mygo-music)                                                                                                                                                                                                  | MyGo 插件清单、设置及社区目录约定参考   | 参考 |
 | [MakcRe/KuGouMusicApi](https://github.com/MakcRe/KuGouMusicApi) · [moli-lihuashi/Mineradio-Vision](https://github.com/moli-lihuashi/Mineradio-Vision) · [1970905901/kgka_Music_hl](https://github.com/1970905901/kgka_Music_hl)                           | 酷狗歌单、云盘、听歌历史与会员接口      | 参考 |
 | [jsososo/QQMusicApi](https://github.com/jsososo/QQMusicApi) · [Yyyangshenghao/simple-music](https://github.com/Yyyangshenghao/simple-music) · [GitHub-ZC/wp_MusicApi](https://github.com/GitHub-ZC/wp_MusicApi)                                           | QQ 音乐歌单、歌手、专辑、搜索与播放接口 | 参考 |
 | [MeoProject/lx-music-api-server](https://github.com/MeoProject/lx-music-api-server) · [chongya369/qqmusic-api-py](https://github.com/chongya369/qqmusic-api-py)                                                                                            | QQ 音乐会员身份                         | 参考 |

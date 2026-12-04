@@ -524,7 +524,7 @@ final class ExternalPluginStore: ObservableObject {
 
     private static func jsStringProperty(_ name: String, in object: String) -> String? {
         let escapedName = NSRegularExpression.escapedPattern(for: name)
-        let pattern = #"(?:["']"# + escapedName + #)["']\s*:\s*(["'])(.*?)\1|"# + escapedName + #"\s*:\s*(["'])(.*?)\3"#
+        let pattern = #"(?:["']\#(escapedName)["']\s*:\s*(["'])(.*?)\1|\#(escapedName)\s*:\s*(["'])(.*?)\3)"#
         guard let regex = try? NSRegularExpression(pattern: pattern),
               let match = regex.firstMatch(in: object, range: NSRange(object.startIndex..., in: object)) else { return nil }
         let capture = match.range(at: 2).location != NSNotFound ? match.range(at: 2) : match.range(at: 4)

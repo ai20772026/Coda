@@ -452,9 +452,13 @@ struct PluginManagementView: View {
         }
     }
 
-    private func importFile(_ result: Result<URL, Error>) {
+    private func importFile(_ result: Result<[URL], Error>) {
         switch result {
-        case .success(let url):
+        case .success(let urls):
+            guard let url = urls.first else {
+                errorMessage = "未选择文件"
+                return
+            }
             let accessing = url.startAccessingSecurityScopedResource()
             defer { if accessing { url.stopAccessingSecurityScopedResource() } }
             do {

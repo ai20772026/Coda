@@ -13,7 +13,8 @@ struct ExternalPluginStoreTests {
         module.exports = {
           userVariables: [
             { key: 'token', name: 'API Token', hint: 'Paste your token' },
-            { key: "region" }
+            { key: "region" },
+            { "key": "token.+?", "name": 'Token regex characters' }
           ]
         }
         """
@@ -24,6 +25,7 @@ struct ExternalPluginStoreTests {
         #expect(store.plugins[0].settings == [
             ExternalPluginSetting(key: "token", label: "API Token", help: "Paste your token"),
             ExternalPluginSetting(key: "region", label: "region", help: nil),
+            ExternalPluginSetting(key: "token.+?", label: "Token regex characters", help: nil),
         ])
         try store.setSetting(store.plugins[0].id, key: "token", value: "musicfree-secret")
         #expect(!(try String(contentsOf: file, encoding: .utf8)).contains("musicfree-secret"))

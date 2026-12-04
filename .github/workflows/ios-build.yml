@@ -10,13 +10,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: unsigned-ipa-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   build:
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
 
@@ -30,21 +31,23 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "build_number=$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
 
-      - name: Build unsigned iOS app
+      - name: Archive unsigned iOS app
         run: |
-          xcodebuild -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
+          xcodebuild archive -workspace ios/CodaIOS.xcworkspace -scheme CodaIOS \
             -configuration Release -destination 'generic/platform=iOS' \
             -derivedDataPath "$RUNNER_TEMP/ios-derived-data" \
+            -archivePath "$RUNNER_TEMP/CodaIOS.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
             DEVELOPMENT_TEAM= \
             IPHONEOS_DEPLOYMENT_TARGET=16.0 \
-            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
-            build
+            MARKETING_VERSION="$VERSION" CURRENT_PROJECT_VERSION="$BUILD_NUMBER"
 
       - name: Package and verify IPA
         run: |
-          APP="$RUNNER_TEMP/ios-derived-data/Build/Products/Release-iphoneos/CodaIOS.app"
+          ARCHIVE="$RUNNER_TEMP/CodaIOS.xcarchive"
+          APP="$ARCHIVE/Products/Applications/CodaIOS.app"
           IPA="$GITHUB_WORKSPACE/CodaIOS-unsigned-$VERSION-$BUILD_NUMBER.ipa"
+          test -d "$ARCHIVE"
           test -d "$APP"
           test -f "$APP/Info.plist"
           MINIMUM_IOS_VERSION=$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist")
