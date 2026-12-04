@@ -803,12 +803,15 @@ final class PlatformMusicAPI {
             }
         }
         if provider == .qq {
-            async let profile = try? QQMusicAPI.shared.singerProfile(mid: item.id, name: item.name)
-            async let songs = QQMusicAPI.shared.artistHotSongs(mid: item.id, name: item.name)
+            let artistID = item.id
+            let artistName = item.name
+            let artistCoverURL = item.coverURL
+            async let profile = try? QQMusicAPI.shared.singerProfile(mid: artistID, name: artistName)
+            async let songs = QQMusicAPI.shared.artistHotSongs(mid: artistID, name: artistName)
             let (details, fetched) = try await (profile, songs)
             try MusicProviderContext.shared.check(ticket)
-            let summary = try Self.decode(ArtistSummary.self, ["id": id, "name": details?.name ?? item.name,
-                "picUrl": (details?.cover ?? item.coverURL)?.absoluteString ?? "", "briefDesc": details?.description ?? ""])
+            let summary = try Self.decode(ArtistSummary.self, ["id": id, "name": details?.name ?? artistName,
+                "picUrl": (details?.cover ?? artistCoverURL)?.absoluteString ?? "", "briefDesc": details?.description ?? ""])
             return .init(artist: summary, hotSongs: try tracks(fetched))
         }
         var songs: [ProviderSong]
@@ -1315,7 +1318,7 @@ extension PlatformMusicAPI {
               item.isOwned == true, item.ownerID == KugouMusicAuth.shared.userId,
               !catalog.charts.contains(id) else { throw MusicProviderError.missingTrack }
         let ticket = MusicProviderContext.shared.ticket
-        let songs = try trackIDs.map(song)
+        let songs = try trackIDs.map { try song($0) }
         try await KugouMusicAPI.shared.addSongs(listID: item.id, songs: songs)
         try MusicProviderContext.shared.check(ticket)
     }
@@ -1330,7 +1333,8 @@ extension PlatformMusicAPI {
     func removeKugouPlaylistTracks(id: Int, trackIDs: [Int]) async throws {
         let item = try ownedKugouPlaylist(id)
         let ticket = MusicProviderContext.shared.ticket
-        try await KugouMusicAPI.shared.deleteSongs(listID: item.id, songs: try trackIDs.map(song))
+        let songs = try trackIDs.map { try song($0) }
+        try await KugouMusicAPI.shared.deleteSongs(listID: item.id, songs: songs)
         try MusicProviderContext.shared.check(ticket)
         AccountStore.shared.invalidateLibrary()
     }
@@ -1497,11 +1501,13 @@ extension PlatformMusicAPI {
     func updateQQPlaylistTracks(id: Int, trackIDs: [Int], adding: Bool) async throws {
         guard provider == .qq, let item = catalog.playlists[id], item.source == .qq else { throw MusicProviderError.missingTrack }
         let ticket = MusicProviderContext.shared.ticket
-        let songs = try trackIDs.map(song)
+        let songs = try trackIDs.map { try song($0) }
         if item.id == QQMusicAPI.qqLikedPlaylistID, !adding, let song = songs.first, songs.count == 1, let mid = song.qqMid {
             try await QQMusicAPI.shared.like(songID: song.id, songmid: mid, liked: false)
         } else {
-            try await QQMusicAPI.shared.updatePlaylistTracks(tid: item.id, songIDs: songs.map(\.id), adding: adding)
+            try await QQMusicAPI.shared.updatePlaylistTracks(
+                tid: item.id, songIDs: songs.map { $0.id }, adding: adding
+            )
         }
         try MusicProviderContext.shared.check(ticket)
         AccountStore.shared.invalidateLibrary()
