@@ -545,7 +545,7 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         return (source, exports.reversed().joined(separator: ", "))
     }
 
-    private static let bridge = """
+    private static let bridge = #"""
     (function() {
       const pending = new Map();
       let next = 0;
@@ -728,7 +728,7 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         }
       };
     })();
-    """
+    """#
 
     private static var platform: String {
         #if os(iOS)
