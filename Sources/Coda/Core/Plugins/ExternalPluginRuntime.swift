@@ -540,6 +540,46 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         """
     }
 
+    private static let base64Compatibility = #"""
+    if (typeof globalThis.atob !== "function") {
+      globalThis.atob = function(input) {
+        const value = String(input).replace(/[\t\n\f\r ]/g, "");
+        const paddingMatch = value.match(/=+$/);
+        const padding = paddingMatch ? paddingMatch[0].length : 0;
+        const data = padding ? value.slice(0, -padding) : value;
+        const paddingIndex = value.indexOf("=");
+        const remainder = data.length % 4;
+        if (remainder === 1 || padding > 2
+            || (padding && (value.length % 4 !== 0 || paddingIndex !== data.length
+              || (padding === 1 && remainder !== 3) || (padding === 2 && remainder !== 2)))) {
+          const error = new Error("The string to be decoded is not correctly encoded");
+          error.name = "InvalidCharacterError";
+          throw error;
+        }
+        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let output = "";
+        let buffer = 0;
+        let bits = 0;
+        for (let index = 0; index < data.length; index++) {
+          const digit = alphabet.indexOf(data.charAt(index));
+          if (digit < 0) {
+            const error = new Error("The string to be decoded is not correctly encoded");
+            error.name = "InvalidCharacterError";
+            throw error;
+          }
+          buffer = (buffer << 6) | digit;
+          bits += 6;
+          if (bits >= 8) {
+            bits -= 8;
+            output += String.fromCharCode((buffer >> bits) & 0xff);
+            buffer &= (1 << bits) - 1;
+          }
+        }
+        return output;
+      };
+    }
+    """#
+
     private static let textDecoderCompatibility = #"""
     if (typeof globalThis.TextDecoder !== "function") {
       (function() {
@@ -1315,6 +1355,7 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
 
     private static let bridge = #"""
     (function() {
+      \#(base64Compatibility)
       \#(textDecoderCompatibility)
       const pending = new Map();
       let next = 0;

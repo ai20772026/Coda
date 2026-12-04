@@ -402,6 +402,33 @@ struct ExternalPluginStoreTests {
             == ["First plain line", "Second plain line"])
     }
 
+    @Test @MainActor func loadsMusicFreePluginsUsingAtobCompatibility() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ExternalPluginStore(kind: .musicFree, fileURL: file)
+        let script = """
+        module.exports = {
+          async search(query) {
+            const binary = atob("5L2g");
+            const bytes = new Uint8Array([
+              binary.charCodeAt(0), binary.charCodeAt(1), binary.charCodeAt(2)
+            ]);
+            const title = new TextDecoder().decode(bytes);
+            if (atob(" SGVsbG8=\\n") !== "Hello") throw new Error("base64 whitespace/padding failed");
+            return { data: [{ id: "atob-song", name: title, artist: query,
+              album: "Album", duration: 180 }], isEnd: true };
+          }
+        };
+        """
+        try store.importMusicFree(Data(script.utf8), fileName: "base64-plugin.js")
+
+        let pages = await store.searchSongs("Artist", limit: 20, offset: 0)
+        let track = try #require(pages.first?.tracks.first)
+        #expect(track.name == "你")
+        #expect(track.externalPlugin?.remoteID == "atob-song")
+    }
+
     @Test @MainActor func searchesAndLoadsPluginCatalogDetailsAndLyrics() async throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
