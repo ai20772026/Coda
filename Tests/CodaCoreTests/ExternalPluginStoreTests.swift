@@ -271,6 +271,49 @@ struct ExternalPluginStoreTests {
         #expect(stream.headers["User-Agent"] == "MusicFree Test UA")
     }
 
+    @Test @MainActor func loadsMusicFreePluginsUsingAxiosRequire() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ExternalPluginStore(kind: .musicFree, fileURL: file)
+        let script = """
+        const axios = require("axios");
+        module.exports = {
+          async search(query, page) {
+            const originalFetch = globalThis.fetch;
+            globalThis.fetch = async function(url, options) {
+              if (url !== "https://api.example.test/search?q=" + query + "&page=" + page) {
+                throw new Error("unexpected URL: " + url);
+              }
+              if (options.method !== "GET") throw new Error("unexpected method");
+              return {
+                status: 200,
+                statusText: "OK",
+                headers: { values: { "content-type": "application/json" } },
+                text: async function() {
+                  return JSON.stringify({ data: { id: "axios-song", name: query,
+                    artist: "Artist", album: "Album", duration: 180 } });
+                }
+              };
+            };
+            try {
+              const client = axios.create({ baseURL: "https://api.example.test" });
+              const response = await client.get("/search", { params: { q: query, page: page } });
+              return { data: [response.data.data], isEnd: true };
+            } finally {
+              globalThis.fetch = originalFetch;
+            }
+          }
+        };
+        """
+        try store.importMusicFree(Data(script.utf8), fileName: "axios-plugin.js")
+
+        let pages = await store.searchSongs("Song", limit: 20, offset: 0)
+        let track = try #require(pages.first?.tracks.first)
+        #expect(track.name == "Song")
+        #expect(track.externalPlugin?.remoteID == "axios-song")
+    }
+
     @Test @MainActor func searchesAndLoadsPluginCatalogDetailsAndLyrics() async throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
