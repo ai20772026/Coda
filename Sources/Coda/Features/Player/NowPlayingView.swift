@@ -140,7 +140,7 @@ struct NowPlayingView: View {
         .onChange(of: player.currentTrack?.id) { _ in
             if playlistTrack != nil { playlistTrack = player.currentTrack }
             iPadComments = iPadPanel == .comments
-                ? player.currentTrack.map { SongCommentsStore(trackID: $0.id) } : nil
+                ? player.currentTrack.map { SongCommentsStore(track: $0) } : nil
         }
         #if os(macOS)
         .onExitCommand {
@@ -728,7 +728,7 @@ struct NowPlayingView: View {
             HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
-                        iPadComments = SongCommentsStore(trackID: track.id)
+                        iPadComments = SongCommentsStore(track: track)
                     }
                     iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
                     playlistTrack = nil
@@ -987,7 +987,7 @@ struct NowPlayingView: View {
         HStack(spacing: Theme.Spacing.small) {
                 iPadPanelButton("text.bubble", label: "歌曲评论", selected: iPadPanel == .comments && playlistTrack == nil) {
                     if let track = player.currentTrack, iPadComments?.trackID != track.id {
-                        iPadComments = SongCommentsStore(trackID: track.id)
+                        iPadComments = SongCommentsStore(track: track)
                     }
                     iPadPanel = iPadPanel == .comments && playlistTrack == nil ? .lyrics : .comments
                     playlistTrack = nil

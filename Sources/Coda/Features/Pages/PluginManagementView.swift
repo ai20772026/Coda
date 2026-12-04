@@ -1,5 +1,45 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import CoreImage.CIFilterBuiltins
+
+private struct ExternalPluginSignInPrompt: Identifiable {
+    let id = UUID()
+    let qr: String?
+    let text: String
+}
+
+private struct ExternalPluginSignInPromptSheet: View {
+    let prompt: ExternalPluginSignInPrompt
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: Theme.Spacing.section) {
+            if let qr = prompt.qr, let image = Self.qrImage(qr) {
+                LoginQRCodeFrame(image: image) { EmptyView() }
+            }
+            Text(prompt.text.isEmpty ? "请按提示完成插件登录" : prompt.text)
+                .multilineTextAlignment(.center)
+                .font(Theme.Typography.body)
+            Button("关闭") { dismiss() }
+                .buttonStyle(.bordered)
+        }
+        .padding(Theme.Spacing.section)
+        .frame(minWidth: 280, minHeight: 260)
+        .presentationDetents([.medium])
+    }
+
+    private static func qrImage(_ value: String) -> PlatformImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(value.utf8)
+        guard let output = filter.outputImage?.transformed(by: .init(scaleX: 8, y: 8)),
+              let cgImage = CIContext().createCGImage(output, from: output.extent) else { return nil }
+        #if os(macOS)
+        return NSImage(cgImage: cgImage, size: NSSize(width: 200, height: 200))
+        #else
+        return UIImage(cgImage: cgImage)
+        #endif
+    }
+}
 
 struct PluginManagementView: View {
     @StateObject private var store: ExternalPluginStore
@@ -15,12 +55,13 @@ struct PluginManagementView: View {
     @State private var communityHasMore = false
     @State private var communityIsLoading = false
     @State private var communityError: String?
+    @State private var installingRepositories: Set<String> = []
 
     private let kind: ExternalPluginKind
 
     init(kind: ExternalPluginKind) {
         self.kind = kind
-        _store = StateObject(wrappedValue: ExternalPluginStore(kind: kind))
+        _store = StateObject(wrappedValue: ExternalPluginRegistry.store(for: kind))
     }
 
     var body: some View {
@@ -61,7 +102,7 @@ struct PluginManagementView: View {
             } header: {
                 Text(kind.title)
             } footer: {
-                Text("目前支持导入、管理和编辑插件设置；插件运行时尚未接入，搜索与播放不会调用这些插件。请只安装你信任的来源，并遵守插件及音乐服务的使用条款。")
+                Text("已启用的插件会参与歌曲搜索与播放。MyGo 支持独立登录、扫码提示和收藏；当前不支持内嵌网页登录、多文件 import 和 MusicFree 第三方 require。请只安装你信任的来源。")
             }
 
             if kind == .myGo {
@@ -202,6 +243,7 @@ struct PluginManagementView: View {
     }
 
     private func communityRow(_ listing: MyGoCommunityListing) -> some View {
+        let isInstalling = installingRepositories.contains(listing.id)
         let isInstalled = store.plugins.contains { plugin in
             guard let sourceURL = plugin.sourceURL,
                   let url = URL(string: sourceURL) else { return false }
@@ -250,11 +292,11 @@ struct PluginManagementView: View {
                 if isInstalled {
                     Label("已安装", systemImage: "checkmark")
                 } else {
-                    Text(isWorking ? "安装中…" : "安装")
+                    Text(isInstalling ? "安装中…" : "安装")
                 }
             }
             .buttonStyle(.borderless)
-            .disabled(isInstalled || isWorking)
+            .disabled(isInstalled || isInstalling)
         }
         .padding(.vertical, Theme.Spacing.tight)
     }
@@ -286,10 +328,10 @@ struct PluginManagementView: View {
     }
 
     private func installCommunityPlugin(_ listing: MyGoCommunityListing) {
-        guard !isWorking else { return }
-        isWorking = true
+        guard !installingRepositories.contains(listing.id) else { return }
+        installingRepositories.insert(listing.id)
         Task { @MainActor in
-            defer { isWorking = false }
+            defer { installingRepositories.remove(listing.id) }
             do {
                 try await store.importMyGo(repository: listing.repository)
             } catch {
@@ -327,7 +369,7 @@ struct PluginManagementView: View {
                 }
             }
 
-            if !plugin.settings.isEmpty {
+            if !plugin.settings.isEmpty || kind == .myGo {
                 Button {
                     editingPlugin = plugin
                 } label: {
@@ -365,18 +407,32 @@ struct PluginManagementView: View {
     private struct PluginSettingsEditor: View {
         @Environment(\.dismiss) private var dismiss
         @State private var plugin: ExternalPlugin
+        @State private var accountLabel = "正在读取…"
+        @State private var isSigningIn = false
+        @State private var isLoadingLiked = false
+        @State private var mediaURL = ""
+        @State private var isImportingMedia = false
+        @State private var signInPrompt: ExternalPluginSignInPrompt?
+        @State private var accountError: String?
 
-        private let store: ExternalPluginStore
+        @ObservedObject private var store: ExternalPluginStore
 
         init(plugin: ExternalPlugin, store: ExternalPluginStore) {
             _plugin = State(initialValue: plugin)
-            self.store = store
+            _store = ObservedObject(wrappedValue: store)
         }
 
         var body: some View {
             NavigationStack {
                 Form {
                     Section(plugin.name) {
+                        NavigationLink(destination: ExternalPluginBrowseView(reference: .init(
+                            pluginID: plugin.id, pluginKind: store.kind,
+                            page: "__home__", title: plugin.name, payload: nil
+                        ))) {
+                            Label("浏览音源内容", systemImage: "square.grid.2x2")
+                        }
+                        .disabled(!plugin.isEnabled)
                         ForEach(plugin.settings) { setting in
                             VStack(alignment: .leading, spacing: Theme.Spacing.tight) {
                                 settingInput(for: setting)
@@ -394,6 +450,102 @@ struct PluginManagementView: View {
                             }
                         }
                     }
+
+                    if store.kind == .musicFree {
+                        Section("导入单曲或歌单") {
+                            TextField("粘贴歌曲或歌单链接", text: $mediaURL)
+                                #if os(iOS)
+                                .keyboardType(.URL)
+                                .textInputAutocapitalization(.never)
+                                #endif
+                                .autocorrectionDisabled()
+                            Button("识别并播放单曲") {
+                                Task { await importMusicFreeMedia(isPlaylist: false) }
+                            }
+                            .disabled(isImportingMedia || !plugin.isEnabled
+                                      || mediaURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            Button("识别并播放歌单") {
+                                Task { await importMusicFreeMedia(isPlaylist: true) }
+                            }
+                            .disabled(isImportingMedia || !plugin.isEnabled
+                                      || mediaURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            if isImportingMedia { ProgressView() }
+                            if let accountError {
+                                Text(accountError)
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.red)
+                            }
+                        }
+                    }
+
+                    if plugin.manifest != nil {
+                        Section("MyGo 账户") {
+                            NavigationLink(destination: ExternalPluginLibraryView(pluginID: plugin.id, store: store)) {
+                                Label("打开 MyGo 资料库", systemImage: "books.vertical")
+                            }
+                            LabeledContent("当前账户", value: accountLabel)
+                            if !store.supportsSignIn(plugin.id) {
+                                Text("此插件未提供登录接口")
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if let error = accountError {
+                                Text(error)
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.red)
+                            }
+                            Button(accountLabel == "未登录" ? "登录插件账户" : "退出插件账户") {
+                                Task { await updateAccount() }
+                            }
+                            .disabled(isSigningIn || !plugin.isEnabled
+                                      || (accountLabel == "未登录"
+                                          ? !store.supportsSignIn(plugin.id)
+                                          : !store.supportsSignOut(plugin.id)))
+                            if let error = store.favoriteErrors[plugin.id] {
+                                Text("收藏状态读取失败：\(error)")
+                                    .font(Theme.Typography.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Button("刷新我的收藏") {
+                                Task { await loadLikedTracks(reset: true) }
+                            }
+                            .disabled(isLoadingLiked || !plugin.isEnabled)
+                            ForEach(store.likedTracks[plugin.id] ?? []) { track in
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(track.name).lineLimit(1)
+                                        Text(track.artistNames)
+                                            .font(Theme.Typography.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer()
+                                    Button {
+                                        PlayerService.shared.play(tracks: [track], source: .none)
+                                    } label: {
+                                        Image(systemName: "play.fill")
+                                    }
+                                    .buttonStyle(.borderless)
+                                    Button {
+                                        Task { await AccountStore.shared.toggleLike(track) }
+                                    } label: {
+                                        Image(systemName: "heart.fill")
+                                            .foregroundStyle(.pink)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
+                            }
+                            if store.likedMore[plugin.id] == true {
+                                Button("加载更多收藏") {
+                                    Task { await loadLikedTracks(reset: false) }
+                                }
+                                .disabled(isLoadingLiked || !plugin.isEnabled)
+                            }
+                            if isLoadingLiked {
+                                ProgressView()
+                            }
+                        }
+                    }
                 }
                 .navigationTitle("插件设置")
                 #if os(iOS)
@@ -406,6 +558,79 @@ struct PluginManagementView: View {
                 }
             }
             .frame(minWidth: 320, minHeight: 240)
+            .task {
+                guard plugin.manifest != nil else { return }
+                do {
+                    try await store.refreshAccount(plugin.id)
+                    accountLabel = store.accountLabel(for: plugin.id)
+                } catch {
+                    accountLabel = "未登录"
+                    accountError = error.localizedDescription
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .externalPluginSignInPrompt)) { notification in
+                guard notification.userInfo?["pluginID"] as? String == plugin.id,
+                      let raw = notification.userInfo?["prompt"] as? String,
+                      let data = raw.data(using: .utf8),
+                      let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+                signInPrompt = ExternalPluginSignInPrompt(
+                    qr: value["qr"] as? String,
+                    text: value["text"] as? String ?? "")
+            }
+            .sheet(item: $signInPrompt) { prompt in
+                ExternalPluginSignInPromptSheet(prompt: prompt)
+            }
+        }
+
+        private func updateAccount() async {
+            guard !isSigningIn else { return }
+            isSigningIn = true
+            accountError = nil
+            defer {
+                isSigningIn = false
+                signInPrompt = nil
+            }
+            do {
+                if accountLabel == "未登录" {
+                    try await store.signIn(plugin.id)
+                } else {
+                    try await store.signOut(plugin.id)
+                }
+                accountLabel = store.accountLabel(for: plugin.id)
+            } catch {
+                accountError = error.localizedDescription
+            }
+        }
+
+        private func importMusicFreeMedia(isPlaylist: Bool) async {
+            guard !isImportingMedia else { return }
+            isImportingMedia = true
+            accountError = nil
+            defer { isImportingMedia = false }
+            do {
+                let tracks: [Track]
+                if isPlaylist {
+                    tracks = try await store.importMusicFreeSheet(pluginID: plugin.id, address: mediaURL)
+                } else {
+                    tracks = [try await store.importMusicFreeItem(pluginID: plugin.id, address: mediaURL)]
+                }
+                PlayerService.shared.play(tracks: tracks, source: .none)
+            } catch {
+                accountError = error.localizedDescription
+            }
+        }
+
+        private func loadLikedTracks(reset: Bool) async {
+            guard !isLoadingLiked else { return }
+            isLoadingLiked = true
+            accountError = nil
+            defer { isLoadingLiked = false }
+            let offset = reset ? 0 : store.likedTracks[plugin.id]?.count ?? 0
+            do {
+                try await store.refreshLikedTracks(plugin.id, offset: offset)
+            } catch {
+                accountError = error.localizedDescription
+            }
         }
 
         private func value(for setting: ExternalPluginSetting) -> Binding<String> {
@@ -446,6 +671,13 @@ struct PluginManagementView: View {
             do {
                 try store.setSetting(plugin.id, key: setting.key, value: value)
                 plugin.settingValues[setting.key] = value
+                Task {
+                    do {
+                        try await store.notifySettingChange(plugin.id, key: setting.key, value: value)
+                    } catch {
+                        ToastCenter.shared.show(error.localizedDescription)
+                    }
+                }
             } catch {
                 ToastCenter.shared.show(error.localizedDescription)
             }

@@ -9,20 +9,14 @@ struct SettingsView: View {
     @State private var pendingStorageDeletion: StorageItem?
     @State private var automaticCacheLimitMB: Int?
     @State private var showsDisclaimer = false
-    @StateObject private var customSourcesPresentation = CustomSourcesPresentation()
-    @StateObject private var fileImporter = FilePicker()
     #if os(iOS)
     @ObservedObject private var bilibiliSyncService = SyncService.shared
-    /// Edit mode for the whole Form; only the custom-source section turns it on, to reorder.
-    @State private var editMode: EditMode = .inactive
     #endif
 
     /// iPhone presents settings in a sheet with its own stack; Mac and iPad
     /// show them in the main content column and push shared destinations.
     private enum SettingsPage: Hashable {
         case licenses
-        case musicFreePlugins
-        case myGoPlugins
     }
 
     private var usesMainColumn: Bool {
@@ -43,14 +37,25 @@ struct SettingsView: View {
             Group {
                 MusicAccountsSection(presentation: accountsPresentation)
 
-                Section("插件") {
-                    NavigationLink(value: SettingsPage.musicFreePlugins) {
+                Section("音源") {
+                    NavigationLink {
+                        PluginManagementView(kind: .musicFree)
+                    } label: {
                         Label("MusicFree 插件", systemImage: "puzzlepiece.extension")
                     }
                     .pageFormNavigationRow()
 
-                    NavigationLink(value: SettingsPage.myGoPlugins) {
+                    NavigationLink {
+                        PluginManagementView(kind: .myGo)
+                    } label: {
                         Label("MyGo Music 插件", systemImage: "puzzlepiece.extension.fill")
+                    }
+                    .pageFormNavigationRow()
+
+                    NavigationLink {
+                        CustomSourcesManagementView()
+                    } label: {
+                        Label("自定义音源", systemImage: "music.note.list")
                     }
                     .pageFormNavigationRow()
                 }
@@ -59,8 +64,6 @@ struct SettingsView: View {
 
                 AutoMixSettingsSection()
                 #endif
-
-                CustomSourcesSection(presentation: customSourcesPresentation)
 
                 #if os(iOS)
                 Section("杂项") {
@@ -137,12 +140,6 @@ struct SettingsView: View {
             }
             #endif
         }))
-        .modifier(CustomSourcesPresenter(presentation: customSourcesPresentation))
-        .filePickerHost(fileImporter)
-        #if os(iOS)
-        // Only while reordering custom sources: native grips, as in the play queue.
-        .environment(\.editMode, $editMode)
-        #endif
         .storageSpaceHost(model: storageModel, pendingDeletion: $pendingStorageDeletion,
                           automaticLimitMB: $automaticCacheLimitMB)
         .sheet(isPresented: $showsDisclaimer) { DisclaimerView() }
@@ -169,10 +166,6 @@ struct SettingsView: View {
             switch page {
             case .licenses:
                 OpenSourceLicensesView()
-            case .musicFreePlugins:
-                PluginManagementView(kind: .musicFree)
-            case .myGoPlugins:
-                PluginManagementView(kind: .myGo)
             }
         }
     }

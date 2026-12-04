@@ -17,6 +17,7 @@ final class AccountStore: ObservableObject {
     @Published var userPlaylists: [PlaylistSummary] = []
     @Published var likedAlbums: [AlbumSummary] = []
     @Published var likedArtists: [ArtistSummary] = []
+    @Published private(set) var externalFavoriteRevision = 0
     @Published private var bilibiliFavoriteAIDs: Set<Int64> = []
     @Published var isBootstrapped = false
 
@@ -255,6 +256,9 @@ final class AccountStore: ObservableObject {
     }
 
     func isLiked(_ track: Track) -> Bool {
+        if let reference = track.externalPlugin {
+            return ExternalPluginRegistry.store(for: reference.kind).isLiked(track)
+        }
         #if os(iOS)
         if track.platformSong?.source == .bilibili,
            let reference = track.platformSong?.bilibili {
@@ -265,6 +269,16 @@ final class AccountStore: ObservableObject {
     }
 
     func toggleLike(_ track: Track) async {
+        if let reference = track.externalPlugin {
+            do {
+                try await ExternalPluginRegistry.store(for: reference.kind).toggleFavorite(track)
+                externalFavoriteRevision += 1
+                NowPlayingManager.shared.refreshLikeState()
+            } catch {
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+            return
+        }
         #if os(iOS)
         if track.platformSong?.source == .bilibili,
            let reference = track.platformSong?.bilibili {
@@ -273,6 +287,11 @@ final class AccountStore: ObservableObject {
         }
         #endif
         await toggleLike(trackID: track.id)
+    }
+
+    func refreshExternalFavoriteStatus(for tracks: [Track]) async {
+        await ExternalPluginRegistry.myGo.refreshFavoriteStatus(for: tracks)
+        externalFavoriteRevision += 1
     }
 
     func toggleLike(trackID: Int) async {

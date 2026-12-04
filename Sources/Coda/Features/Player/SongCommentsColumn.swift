@@ -55,6 +55,39 @@ struct SongCommentsColumn: View {
         }
     }
 
+    private var pluginComposer: some View {
+        VStack(alignment: .leading, spacing: Theme.Spacing.small) {
+            HStack(alignment: .bottom, spacing: Theme.Spacing.control) {
+                TextField("写下你的感受…", text: $model.draft, axis: .vertical)
+                    .font(Theme.Typography.body)
+                    .lineLimit(1...4)
+                    .focused($isComposing)
+                    .disabled(model.isSubmitting)
+                    .padding(Theme.Spacing.control)
+                    .background(.white.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+                Button {
+                    Task {
+                        if await model.send() {
+                            isComposing = false
+                            ToastCenter.shared.show(String(localized: "评论已发送"))
+                        }
+                    }
+                } label: {
+                    if model.isSubmitting { ProgressView().tint(.white) }
+                    else { Image(systemName: "paperplane.fill").foregroundStyle(.white) }
+                }
+                .frame(width: 42, height: 42)
+                .background(.white.opacity(0.15), in: Circle())
+                .buttonStyle(.plain)
+                .disabled(model.isSubmitting || model.draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .accessibilityLabel("发送评论")
+            }
+            if let error = model.actionError {
+                Text(error).font(Theme.Typography.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
     private var column: some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.component) {
             HStack(alignment: .center, spacing: Theme.Spacing.component) {
@@ -63,21 +96,27 @@ struct SongCommentsColumn: View {
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
                 Spacer(minLength: 0)
-                Picker("评论排序", selection: Binding(
-                    get: { model.sort },
-                    set: { sort in Task { await model.select(sort) } }
-                )) {
-                    Text("热门").tag(SongCommentSort.hot)
-                    Text("最新").tag(SongCommentSort.latest)
+                if !model.isPluginTrack {
+                    Picker("评论排序", selection: Binding(
+                        get: { model.sort },
+                        set: { sort in Task { await model.select(sort) } }
+                    )) {
+                        Text("热门").tag(SongCommentSort.hot)
+                        Text("最新").tag(SongCommentSort.latest)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 164)
+                    .disabled(model.isSubmitting)
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 164)
-                .disabled(model.isSubmitting)
             }
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            if account.provider == .netease { composer }
+            if model.supportsPluginActions {
+                pluginComposer
+            } else if account.provider == .netease {
+                composer
+            }
         }
         .foregroundStyle(.white)
         .padding(.horizontal, flushPanelEdges ? 0 : Theme.Layout.contentInset)
@@ -117,7 +156,7 @@ struct SongCommentsColumn: View {
                             Text(error).foregroundStyle(.white.opacity(0.65))
                             Button("重新加载") { Task { await model.reload() } }
                                 .buttonStyle(.bordered)
-                            if account.authenticatedAccountID == nil {
+                            if !model.isPluginTrack && account.authenticatedAccountID == nil {
                                 Button("登录网易云音乐", action: openLogin)
                             }
                         }
@@ -181,7 +220,7 @@ struct SongCommentsColumn: View {
                     }
                     Spacer(minLength: 4)
                     Button {
-                        if requiresLogin() { return }
+                        if !model.supportsPluginActions && requiresLogin() { return }
                         Task { await model.toggleLike(comment) }
                     } label: {
                         HStack(spacing: Theme.Spacing.tight) {
@@ -196,7 +235,7 @@ struct SongCommentsColumn: View {
                     .buttonStyle(.plain)
                     .disabled(model.busyCommentIDs.contains(comment.id))
                     .accessibilityLabel(comment.liked ? "取消点赞" : "点赞评论")
-                    .disabled(account.provider != .netease)
+                    .disabled(!model.supportsPluginActions && account.provider != .netease)
                 }
                 Text(comment.content)
                     .font(Theme.Typography.body)
@@ -212,26 +251,30 @@ struct SongCommentsColumn: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
                 }
+                if !model.isPluginTrack {
+                    Button("回复") {
+                        if requiresLogin() { return }
+                        model.replyingTo = comment
+                        isComposing = true
+                    }
+                    .disabled(account.provider != .netease)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.5))
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .contextMenu {
+            if !model.isPluginTrack {
                 Button("回复") {
                     if requiresLogin() { return }
                     model.replyingTo = comment
                     isComposing = true
                 }
                 .disabled(account.provider != .netease)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.white.opacity(0.5))
-                .buttonStyle(.plain)
-            }
-        }
-        .contextMenu {
-            Button("回复") {
-                if requiresLogin() { return }
-                model.replyingTo = comment
-                isComposing = true
-            }
-            .disabled(account.provider != .netease)
-            if account.authenticatedAccountID == comment.user.userId {
-                Button("删除评论", role: .destructive) { deleting = comment }
+                if account.authenticatedAccountID == comment.user.userId {
+                    Button("删除评论", role: .destructive) { deleting = comment }
+                }
             }
         }
     }

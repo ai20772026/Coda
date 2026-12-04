@@ -91,6 +91,9 @@ final class ProgressiveLoader: NSObject, @unchecked Sendable {
     /// Confined to workQueue after init: a host that cannot be reached is
     /// swapped for its CDN twin (see `retryOnTwinHost`).
     private var remoteURL: URL
+    private let headers: [String: String]
+    private let allowCDNFailover: Bool
+    private let mirrorEnabled: Bool
     private let partURL: URL
     private let typeHint: AudioFileTypeID
     /// Decoded output format — the engine's fixed graph format; the
@@ -187,8 +190,13 @@ final class ProgressiveLoader: NSObject, @unchecked Sendable {
     private var completed = false
 
     init(remoteURL: URL, formatHint: String?, partURL: URL,
-         output: AVAudioFormat, queue: DispatchQueue) {
-        self.remoteURL = NeteaseCDNHost.preferred(for: remoteURL)
+         output: AVAudioFormat, queue: DispatchQueue,
+         headers: [String: String] = [:], preserveHost: Bool = false,
+         mirrorEnabled: Bool = true) {
+        self.remoteURL = preserveHost ? remoteURL : NeteaseCDNHost.preferred(for: remoteURL)
+        self.headers = headers
+        allowCDNFailover = !preserveHost
+        self.mirrorEnabled = mirrorEnabled
         self.partURL = partURL
         self.outputFormat = output
         self.callbackQueue = queue
@@ -285,14 +293,17 @@ final class ProgressiveLoader: NSObject, @unchecked Sendable {
         }
         streamID = sid
 
-        FileManager.default.createFile(atPath: partURL.path, contents: nil)
-        guard let handle = try? FileHandle(forWritingTo: partURL) else {
-            // Keep playing without the cache mirror rather than failing playback.
+        if mirrorEnabled {
+            FileManager.default.createFile(atPath: partURL.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: partURL) else {
+                cacheAbandoned = true
+                startRequest(rangeOffset: nil)
+                return
+            }
+            fileHandle = handle
+        } else {
             cacheAbandoned = true
-            startRequest(rangeOffset: nil)
-            return
         }
-        fileHandle = handle
         startRequest(rangeOffset: nil)
     }
 
@@ -388,6 +399,9 @@ final class ProgressiveLoader: NSObject, @unchecked Sendable {
         requestRangeOffset = rangeOffset
         receivedResponse = false
         var request = URLRequest(url: remoteURL)
+        for (name, value) in headers {
+            request.setValue(value, forHTTPHeaderField: name)
+        }
         if let rangeOffset {
             request.setValue("bytes=\(rangeOffset)-", forHTTPHeaderField: "Range")
             expectPartialContent = true
@@ -797,7 +811,8 @@ extension ProgressiveLoader: URLSessionDataDelegate {
     /// failure is reported even when the twin was already tried, so later
     /// songs do not pay for this host again.
     private func retryOnTwinHost(after error: Error) -> Bool {
-        guard let twin = NeteaseCDNHost.failover(from: remoteURL, after: error),
+        guard allowCDNFailover,
+              let twin = NeteaseCDNHost.failover(from: remoteURL, after: error),
               !triedTwinHost else { return false }
         triedTwinHost = true
         remoteURL = twin

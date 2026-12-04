@@ -91,6 +91,8 @@ enum PlaybackSourceResolver {
 
     struct Resolution {
         var url: URL?
+        var requestHeaders: [String: String] = [:]
+        var formatHint: String?
         /// The platform's answer, when its stream is the one to play.
         var data: SongURLData?
         var unblock: ResolvedAudioSource?
@@ -106,6 +108,9 @@ enum PlaybackSourceResolver {
 
     /// Asks the track's own platform.
     static func official(_ track: Track) async -> Official {
+        if track.externalPlugin != nil {
+            return Official(error: ExternalPluginRuntime.RuntimeError.unsupported("官方平台音源"))
+        }
         let settings = SettingsManager.shared
         do {
             #if os(iOS)
@@ -142,6 +147,22 @@ enum PlaybackSourceResolver {
     static func resolve(_ track: Track, official known: Official? = nil,
                         excluding excluded: Set<AudioSourceID> = [],
                         purpose: UnblockResolver.Purpose = .playback) async -> Resolution {
+        if let reference = track.externalPlugin {
+            do {
+                let stream = try await ExternalPluginRegistry.store(for: reference.kind).resolveStream(
+                    for: track, quality: SettingsManager.shared.preferredPlaybackQuality.rawValue)
+                return Resolution(
+                    url: stream.0,
+                    requestHeaders: stream.1,
+                    formatHint: stream.3,
+                    failure: PlaybackFailure(platform: reference.sourceName, official: nil))
+            } catch {
+                return Resolution(
+                    url: nil,
+                    failure: PlaybackFailure(platform: reference.sourceName,
+                                             official: PlaybackFailure.describe(error)))
+            }
+        }
         let official: Official
         if let known { official = known } else { official = await Self.official(track) }
         let url = official.data?.url.flatMap { track.playbackURL($0) }
@@ -162,6 +183,7 @@ enum PlaybackSourceResolver {
     }
 
     static func platformName(_ track: Track) -> String {
+        if let reference = track.externalPlugin { return reference.sourceName }
         if track.platformSong?.source == .bilibili { return "哔哩哔哩" }
         return (track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease).name
     }

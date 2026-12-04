@@ -1,5 +1,32 @@
 // Adapted from XIaodou0416/Beans-Music (MIT); see ThirdPartyNotices/Beans-Music.md.
 import Foundation
+import CryptoKit
+
+struct ExternalPluginTrackReference: Codable, Hashable, Sendable {
+    let pluginID: String
+    let kind: ExternalPluginKind
+    let remoteID: String
+    let sourceName: String
+    let shareURL: URL?
+    let payload: String?
+
+    var identityKey: String {
+        "\(kind.rawValue):\(pluginID):\(remoteID)"
+    }
+
+    var isEpisode: Bool {
+        guard let payload, let data = payload.data(using: .utf8),
+              let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        return value["showId"] != nil || value["showID"] != nil
+    }
+
+    static func localTrackID(pluginID: String, remoteID: String) -> Int {
+        let data = Data("\(pluginID)\u{0}\(remoteID)".utf8)
+        let digest = SHA256.hash(data: data)
+        let value = digest.prefix(8).reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+        return -Int(max(1, value & UInt64(Int.max)))
+    }
+}
 
 /// 音质等级。
 enum ProviderAudioQuality: String, CaseIterable, Identifiable {

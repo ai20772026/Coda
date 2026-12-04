@@ -505,12 +505,23 @@ final class SearchViewModel: ObservableObject {
         async let kugou = searchSongs(on: .kugou, keyword: keyword, limit: limit, offset: offset)
         async let qishui = searchSongs(on: .qishui, keyword: keyword, limit: limit, offset: offset)
         async let bodian = searchSongs(on: .bodian, keyword: keyword, limit: limit, offset: offset)
+        async let musicFree = ExternalPluginRegistry.musicFree.searchSongs(keyword, limit: limit, offset: offset)
+        async let myGo = ExternalPluginRegistry.myGo.searchSongs(keyword, limit: limit, offset: offset)
         #if os(iOS)
         async let bilibili = searchBilibili(keyword: keyword, limit: limit, offset: offset)
-        let pages = await [netease, qq, kugou, qishui, bodian, bilibili]
+        var pages = await [netease, qq, kugou, qishui, bodian, bilibili]
         #else
-        let pages = await [netease, qq, kugou, qishui, bodian]
+        var pages = await [netease, qq, kugou, qishui, bodian]
         #endif
+        let externalPages = await musicFree + myGo
+        let externalTracks = externalPages.flatMap(\.tracks)
+        Task { @MainActor in
+            await AccountStore.shared.refreshExternalFavoriteStatus(for: externalTracks)
+        }
+        pages.append(contentsOf: externalPages.map {
+            ProviderSongSearchPage(source: $0.source, tracks: $0.tracks,
+                                  hasMore: $0.hasMore, error: $0.error)
+        })
         let currentProvider = MusicProviderContext.shared.current
         let ordered = pages.sorted {
             if $0.source == currentProvider.name { return true }
@@ -960,7 +971,13 @@ struct SearchView: View {
                     playlistCards(model.playlists.prefix(visibleCount))
                 }
             }
-            if currentEmpty, !model.isLoading {
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .artist, compact: true)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .album, compact: true)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .playlist, compact: true)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .show, compact: true)
+            if currentEmpty, !model.isLoading,
+               !ExternalPluginRegistry.musicFree.plugins.contains(where: \.isEnabled),
+               !ExternalPluginRegistry.myGo.plugins.contains(where: \.isEnabled) {
                 EmptyStateView(icon: "magnifyingglass", title: "没有找到相关结果")
                     .frame(minHeight: 300)
             }
@@ -980,20 +997,19 @@ struct SearchView: View {
                 artistCards(model.artists)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .artist)
         case .albums:
             CardGrid {
                 albumCards(model.albums)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .album)
         case .playlists:
             VStack(spacing: Theme.Spacing.section) {
                 playlistPlatformPicker
                 if model.isLoading {
                     ProgressView().frame(maxWidth: .infinity).padding()
-                } else if model.playlists.isEmpty {
-                    EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
-                        .frame(minHeight: 300)
-                } else {
+                } else if !model.playlists.isEmpty {
                     CardGrid {
                         playlistCards(model.playlists) {
                             Task { await model.loadMorePlaylists() }
@@ -1001,7 +1017,12 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                     playlistPageFooter
+                } else if !ExternalPluginRegistry.musicFree.plugins.contains(where: \.isEnabled),
+                          !ExternalPluginRegistry.myGo.plugins.contains(where: \.isEnabled) {
+                    EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
+                        .frame(minHeight: 300)
                 }
+                ExternalPluginCatalogSearchView(query: model.query, mediaKind: .playlist)
             }
         }
     }

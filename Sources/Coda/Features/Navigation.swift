@@ -126,6 +126,8 @@ enum Destination: Hashable {
     case search(String)
     case qqBrowse(QQMusicBrowseKind)
     case exploreCategory(String)
+    case externalPluginMedia(ExternalPluginMediaReference)
+    case externalPluginBrowse(ExternalPluginBrowseReference)
 }
 
 extension Destination {
@@ -254,6 +256,10 @@ struct DestinationsModifier: ViewModifier {
             QQMusicBrowseView(kind: kind)
         case .exploreCategory(let category):
             ExploreCategoryView(category: category)
+        case .externalPluginMedia(let reference):
+            ExternalPluginMediaDetailView(reference: reference)
+        case .externalPluginBrowse(let reference):
+            ExternalPluginBrowseView(reference: reference)
         }
     }
 }

@@ -130,6 +130,7 @@ struct TrackRow: View {
     private var isPlayable: Bool { playability == .playable || isOffline }
     private var needsNetwork: Bool { downloadState.needsNetwork }
     private var canChangeFavorite: Bool {
+        if track.externalPlugin?.kind == .myGo { return true }
         #if os(iOS)
         if track.platformSong?.source == .bilibili {
             return BilibiliIOSAPI.shared.isLoggedIn
@@ -139,7 +140,7 @@ struct TrackRow: View {
         return trackProvider == account.provider && account.provider.supportsFavoriteChanges
     }
     private var canAddToCurrentProviderPlaylist: Bool {
-        guard track.platformSong?.source != .bilibili else { return false }
+        guard track.externalPlugin == nil, track.platformSong?.source != .bilibili else { return false }
         let trackProvider = track.platformSong.flatMap { MusicProvider(rawValue: $0.source.rawValue) } ?? .netease
         return trackProvider == account.provider && account.provider.supports(.playlistTrackAddition)
     }
@@ -400,12 +401,12 @@ struct TrackRow: View {
         HStack(spacing: 8) {
             #if os(macOS)
             // A saved track already keeps the button visible through its own state.
-            if track.platformSong?.source != .bilibili {
+            if track.externalPlugin == nil, track.platformSong?.source != .bilibili {
                 TrackDownloadButton(track: track, isVisible: isHovering)
                     .id(track.id)
             }
             #else
-            if track.platformSong?.source != .bilibili {
+            if track.externalPlugin == nil, track.platformSong?.source != .bilibili {
                 TrackDownloadButton(track: track, isVisible: false)
             }
             #endif
@@ -509,7 +510,9 @@ struct TrackRow: View {
     @ViewBuilder
     private var contextMenuItems: some View {
         Button("播放") { onPlay() }
-        TrackDownloadActions(track: track)
+        if track.externalPlugin == nil {
+            TrackDownloadActions(track: track)
+        }
         if track.platformSong?.source != .bilibili || (track.platformSong?.bilibili?.cid ?? 0) > 0 {
             Button("下一首播放") {
                 player.addToPlayNext(track)
