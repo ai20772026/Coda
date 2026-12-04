@@ -526,7 +526,7 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
             let type = ns.substring(with: match.range(at: 2))
             let name = String(source[nameRange])
             exports.append("\(name): \(name)")
-            source.replaceSubrange(fullRange, with: "\(async)\(type) ")
+            source.replaceSubrange(fullRange, with: "\(async)\(type) \(name)")
         }
         let named = #"(?m)^\s*export\s*\{([^}]+)\}\s*;?\s*$"#
         if let regex = try? NSRegularExpression(pattern: named) {

@@ -172,7 +172,10 @@ struct ExternalPluginStoreTests {
           return { url: "https://cdn.example.com/audio", type: "mp3", quality, bitRate: 320000,
             headers: { "X-Remote-ID": id } };
         }
-        export function signIn() { accountValue = { id: "listener", name: "Listener" }; return accountValue; }
+        export async function signIn() {
+          accountValue = { id: "listener", name: "Listener" };
+          return accountValue;
+        }
         export function signOut() { accountValue = null; likedIDs.clear(); }
         export function account() { return accountValue; }
         export function isLiked({ ids }) {
