@@ -864,21 +864,35 @@ final class ExternalPluginStore: ObservableObject {
             throw ExternalPluginRuntime.RuntimeError.disabled
         }
         let raw: String?
+        var musicFreeItem: [String: Any]?
         switch kind {
         case .myGo:
             raw = try await invokeOptional(plugin, function: "lyrics",
                                            arguments: [["id": reference.remoteID]])
         case .musicFree:
-            let item = try await musicFreeTrackItem(track, reference: reference, plugin: plugin)
+            let item = try await musicFreeTrackItem(
+                track, reference: reference, plugin: plugin, includeMusicInfo: false)
+            musicFreeItem = item
             raw = try await invokeOptional(plugin, function: "getLyric", arguments: [item])
         }
-        guard let raw else { return nil }
-        let value = try Self.object(from: raw)
+        var value = try raw.map { try Self.object(from: $0) } ?? [:]
+        if let musicFreeItem {
+            for key in ["lrc", "rawLrc", "translation"] {
+                if value[key] == nil || value[key] is NSNull || Self.string(value[key])?.isEmpty == true {
+                    value[key] = musicFreeItem[key]
+                }
+            }
+        }
+        guard !value.isEmpty else { return nil }
         let lrcValue = value["lrc"]
-        var lrc = Self.string(lrcValue) ?? Self.string(value["rawLrc"])
-            ?? Self.string(value["lyric"]) ?? ""
+        var lrc = Self.string(value["rawLrc"]) ?? Self.string(value["lyric"])
+            ?? Self.string(lrcValue) ?? ""
         if let nested = lrcValue as? [String: Any] {
-            lrc = Self.string(nested["lyric"]) ?? Self.string(nested["rawLrc"]) ?? lrc
+            lrc = Self.string(nested["rawLrc"]) ?? Self.string(nested["lyric"]) ?? lrc
+        }
+        if kind == .musicFree, let url = URL(string: lrc),
+           ["http", "https"].contains(url.scheme?.lowercased() ?? "") {
+            lrc = try await runtime(for: plugin).fetchUTF8Text(lrc)
         }
         var translation = Self.string(value["translation"])
             ?? Self.string(value["trans"]) ?? Self.string(value["tlyric"])
@@ -900,6 +914,13 @@ final class ExternalPluginStore: ObservableObject {
                 lyricUser: nil, transUser: nil, nolyric: nil, uncollected: nil)
         }
         guard !lrc.isEmpty else { return nil }
+        if LyricsParser.parseLRC(lrc).isEmpty {
+            let lines = lrc.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            guard !lines.isEmpty else { return nil }
+            lrc = lines.map { "[00:00.00]\($0)" }.joined(separator: "\n")
+        }
         return try AlternativeLyricsAPI.response(lrc: lrc, translation: translation)
     }
 
@@ -1563,7 +1584,7 @@ final class ExternalPluginStore: ObservableObject {
     }
 
     private func musicFreeTrackItem(_ track: Track, reference: ExternalPluginTrackReference,
-                                    plugin: ExternalPlugin) async throws -> [String: Any] {
+                                    plugin: ExternalPlugin, includeMusicInfo: Bool = true) async throws -> [String: Any] {
         let data = reference.payload?.data(using: .utf8) ?? Data()
         var item = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         item["id"] = reference.remoteID
@@ -1573,7 +1594,8 @@ final class ExternalPluginStore: ObservableObject {
         item["album"] = track.album.name
         item["artwork"] = track.album.picUrl ?? ""
         item["duration"] = track.duration
-        if let rawInfo = try await invokeOptional(plugin, function: "getMusicInfo", arguments: [item]) {
+        if includeMusicInfo,
+           let rawInfo = try await invokeOptional(plugin, function: "getMusicInfo", arguments: [item]) {
             let info = try Self.object(from: rawInfo)
             item.merge(info) { _, updated in updated }
         }

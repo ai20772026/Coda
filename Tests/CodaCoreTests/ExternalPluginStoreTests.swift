@@ -350,6 +350,58 @@ struct ExternalPluginStoreTests {
         #expect(track.externalPlugin?.remoteID == "/music/1")
     }
 
+    @Test @MainActor func loadsMusicFreeLyricsUsingTextDecoderWithoutMusicInfo() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ExternalPluginStore(kind: .musicFree, fileURL: file)
+        let script = """
+        module.exports = {
+          async search(query) {
+            return { data: [
+              { id: "decoder-song", name: query, artist: "Artist",
+                album: "Album", duration: 180, platform: "Decoder" },
+              { id: "embedded-song", name: "Embedded", artist: "Artist",
+                album: "Album", duration: 180, platform: "Decoder",
+                rawLrc: "[00:00.00]Embedded lyric" },
+              { id: "plain-song", name: "Plain", artist: "Artist",
+                album: "Album", duration: 180, platform: "Decoder" }
+            ], isEnd: true };
+          },
+          async getMusicInfo() { throw new Error("metadata endpoint unavailable"); },
+          async getLyric(item) {
+            if (item.id === "embedded-song") return null;
+            if (item.id === "plain-song") return { rawLrc: "First plain line\nSecond plain line" };
+            const decoder = new TextDecoder("utf-8");
+            const bytes = new Uint8Array([91, 48, 48, 58, 48, 48, 46, 48, 48, 93, 228, 189, 160]);
+            const streamDecoder = new TextDecoder();
+            const first = streamDecoder.decode(new Uint8Array([228, 189]), { stream: true });
+            const last = streamDecoder.decode(new Uint8Array([160]));
+            if (first + last !== "你") throw new Error("streaming UTF-8 decode failed");
+            return { rawLrc: decoder.decode(bytes) };
+          }
+        };
+        """
+        try store.importMusicFree(Data(script.utf8), fileName: "decoder-plugin.js")
+
+        let pages = await store.searchSongs("Decoder lyric", limit: 20, offset: 0)
+        let track = try #require(pages.first?.tracks.first)
+        let response = try #require(try await store.lyrics(for: track))
+        #expect(response.lrc?.lyric == "[00:00.00]你")
+        #expect(LyricsParser.parse(response, track: track).lines.map(\.text) == ["你"])
+        let embeddedTrack = try #require(pages.first?.tracks.first {
+            $0.externalPlugin?.remoteID == "embedded-song"
+        })
+        let embedded = try #require(try await store.lyrics(for: embeddedTrack))
+        #expect(embedded.lrc?.lyric == "[00:00.00]Embedded lyric")
+        let plainTrack = try #require(pages.first?.tracks.first {
+            $0.externalPlugin?.remoteID == "plain-song"
+        })
+        let plain = try #require(try await store.lyrics(for: plainTrack))
+        #expect(LyricsParser.parse(plain, track: plainTrack).lines.map(\.text)
+            == ["First plain line", "Second plain line"])
+    }
+
     @Test @MainActor func searchesAndLoadsPluginCatalogDetailsAndLyrics() async throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
