@@ -540,6 +540,124 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         """
     }
 
+    private static let base64Compatibility = #"""
+    if (typeof globalThis.atob !== "function") {
+      globalThis.atob = function(input) {
+        const value = String(input).replace(/[\t\n\f\r ]/g, "");
+        const paddingMatch = value.match(/=+$/);
+        const padding = paddingMatch ? paddingMatch[0].length : 0;
+        const data = padding ? value.slice(0, -padding) : value;
+        const paddingIndex = value.indexOf("=");
+        const remainder = data.length % 4;
+        if (remainder === 1 || padding > 2
+            || (padding && (value.length % 4 !== 0 || paddingIndex !== data.length
+              || (padding === 1 && remainder !== 3) || (padding === 2 && remainder !== 2)))) {
+          const error = new Error("The string to be decoded is not correctly encoded");
+          error.name = "InvalidCharacterError";
+          throw error;
+        }
+        const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let output = "";
+        let buffer = 0;
+        let bits = 0;
+        for (let index = 0; index < data.length; index++) {
+          const digit = alphabet.indexOf(data.charAt(index));
+          if (digit < 0) {
+            const error = new Error("The string to be decoded is not correctly encoded");
+            error.name = "InvalidCharacterError";
+            throw error;
+          }
+          buffer = (buffer << 6) | digit;
+          bits += 6;
+          if (bits >= 8) {
+            bits -= 8;
+            output += String.fromCharCode((buffer >> bits) & 0xff);
+            buffer &= (1 << bits) - 1;
+          }
+        }
+        return output;
+      };
+    }
+    """#
+
+    private static let textEncoderCompatibility = #"""
+    if (typeof globalThis.TextEncoder !== "function") {
+      (function() {
+        const utf8Bytes = function(value) {
+          const text = String(value);
+          const bytes = [];
+          for (let index = 0; index < text.length; index++) {
+            let point = text.charCodeAt(index);
+            if (point >= 0xd800 && point <= 0xdbff) {
+              const next = index + 1 < text.length ? text.charCodeAt(index + 1) : 0;
+              if (next >= 0xdc00 && next <= 0xdfff) {
+                point = 0x10000 + ((point - 0xd800) << 10) + (next - 0xdc00);
+                index++;
+              } else {
+                point = 0xfffd;
+              }
+            } else if (point >= 0xdc00 && point <= 0xdfff) {
+              point = 0xfffd;
+            }
+            if (point <= 0x7f) bytes.push(point);
+            else if (point <= 0x7ff) {
+              bytes.push(0xc0 | (point >> 6), 0x80 | (point & 0x3f));
+            } else if (point <= 0xffff) {
+              bytes.push(0xe0 | (point >> 12), 0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f));
+            } else {
+              bytes.push(0xf0 | (point >> 18), 0x80 | ((point >> 12) & 0x3f),
+                0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f));
+            }
+          }
+          return bytes;
+        };
+        const CodaTextEncoder = function() {
+          if (!(this instanceof CodaTextEncoder)) throw new TypeError("TextEncoder must be constructed with new");
+          this.encoding = "utf-8";
+        };
+        CodaTextEncoder.prototype.encode = function(input) {
+          return new Uint8Array(utf8Bytes(input === undefined ? "" : String(input)));
+        };
+        CodaTextEncoder.prototype.encodeInto = function(input, destination) {
+          if (!(destination instanceof Uint8Array)) throw new TypeError("encodeInto destination must be a Uint8Array");
+          const text = input === undefined ? "" : String(input);
+          let read = 0;
+          let written = 0;
+          while (read < text.length) {
+            const first = text.charCodeAt(read);
+            let point = first;
+            let units = 1;
+            if (first >= 0xd800 && first <= 0xdbff) {
+              const next = read + 1 < text.length ? text.charCodeAt(read + 1) : 0;
+              if (next >= 0xdc00 && next <= 0xdfff) {
+                point = 0x10000 + ((first - 0xd800) << 10) + (next - 0xdc00);
+                units = 2;
+              } else {
+                point = 0xfffd;
+              }
+            } else if (first >= 0xdc00 && first <= 0xdfff) {
+              point = 0xfffd;
+            }
+            let bytes;
+            if (point <= 0x7f) bytes = [point];
+            else if (point <= 0x7ff) bytes = [0xc0 | (point >> 6), 0x80 | (point & 0x3f)];
+            else if (point <= 0xffff) {
+              bytes = [0xe0 | (point >> 12), 0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f)];
+            } else {
+              bytes = [0xf0 | (point >> 18), 0x80 | ((point >> 12) & 0x3f),
+                0x80 | ((point >> 6) & 0x3f), 0x80 | (point & 0x3f)];
+            }
+            if (destination.length - written < bytes.length) break;
+            bytes.forEach(function(byte) { destination[written++] = byte; });
+            read += units;
+          }
+          return { read: read, written: written };
+        };
+        globalThis.TextEncoder = CodaTextEncoder;
+      })();
+    }
+    """#
+
     private static let textDecoderCompatibility = #"""
     if (typeof globalThis.TextDecoder !== "function") {
       (function() {
@@ -1315,6 +1433,8 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
 
     private static let bridge = #"""
     (function() {
+      \#(base64Compatibility)
+      \#(textEncoderCompatibility)
       \#(textDecoderCompatibility)
       const pending = new Map();
       let next = 0;

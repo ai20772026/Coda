@@ -175,7 +175,7 @@
 
 插件音源作为独立来源加入 Coda 搜索，不替换现有平台；搜索结果按插件来源分组，插件歌曲保留插件身份，播放时使用插件返回的 URL 和请求头。MyGo 收藏与 Coda 当前登录的平台账号隔离。MyGo 插件的 `fetch` 按 `plugin.json` 的 `permissions.network` 限制；MusicFree 格式没有网络权限清单，因此可访问任意网络地址。安装前请检查脚本并确认信任来源。
 
-**兼容边界：**Coda 能承载的目录浏览、搜索、列表详情、分页、播放、歌词、评论、收藏及歌单操作已转换为 Coda 页面和播放器行为；具体项目是否提供某项功能，仍取决于插件是否导出对应函数。扫码登录提示已接入 Coda 二维码窗口。MusicFree 运行时提供 UTF-8 `TextDecoder` 兼容、基于 `fetch` 的 `axios`（常用 GET/POST、`create`、params 与 JSON 响应）、`url`，以及支持常用 CSS 选择器和 `.find/.each/.text/.html/.attr` 的轻量 `cheerio` 兼容层和常见 HTML 实体 `he` 编解码；这些不是完整 Web API/Node.js 包，其他第三方 `require` 模块仍不支持。MyGo 的远程设备控制、插件原生进程 `host.spawn`、完整的权限变更确认和插件专用图片请求头尚未实现；`webSignIn`、多文件 `import` 也暂不支持，依赖这些能力的插件可能无法运行。MyGo GitHub 安装目前读取默认分支的 `plugin.json` 与单个入口脚本，不处理上游平台专用 release ZIP/原生二进制；`requestHeaders` 暂不支持 `{storage:key}` 和设置值动态 host。插件歌词使用 Coda 的歌词视图，但不会进入上游原生歌词编辑/贡献流程。
+**兼容边界：**Coda 能承载的目录浏览、搜索、列表详情、分页、播放、歌词、评论、收藏及歌单操作已转换为 Coda 页面和播放器行为；具体项目是否提供某项功能，仍取决于插件是否导出对应函数。扫码登录提示已接入 Coda 二维码窗口。插件运行时提供 UTF-8 `TextEncoder`、`TextDecoder`、`atob` 兼容、基于 `fetch` 的 `axios`（常用 GET/POST、`create`、params 与 JSON 响应）、`url`，以及支持常用 CSS 选择器和 `.find/.each/.text/.html/.attr` 的轻量 `cheerio` 兼容层和常见 HTML 实体 `he` 编解码；这些不是完整 Web API/Node.js 包，其他第三方 `require` 模块仍不支持。MyGo 的远程设备控制、插件原生进程 `host.spawn`、完整的权限变更确认和插件专用图片请求头尚未实现；`webSignIn`、多文件 `import` 也暂不支持，依赖这些能力的插件可能无法运行。MyGo GitHub 安装目前读取默认分支的 `plugin.json` 与单个入口脚本，不处理上游平台专用 release ZIP/原生二进制；`requestHeaders` 暂不支持 `{storage:key}` 和设置值动态 host。插件歌词使用 Coda 的歌词视图，但不会进入上游原生歌词编辑/贡献流程。
 
 ## 下载
 

@@ -484,23 +484,24 @@ struct PluginManagementView: View {
                                 Label("打开 MyGo 资料库", systemImage: "books.vertical")
                             }
                             LabeledContent("当前账户", value: accountLabel)
-                            if !store.supportsSignIn(plugin.id) {
-                                Text("此插件未提供登录接口")
-                                    .font(Theme.Typography.caption)
-                                    .foregroundStyle(.secondary)
-                            }
                             if let error = accountError {
                                 Text(error)
                                     .font(Theme.Typography.caption)
                                     .foregroundStyle(.red)
                             }
-                            Button(accountLabel == "未登录" ? "登录插件账户" : "退出插件账户") {
-                                Task { await updateAccount() }
+                            if accountLabel == "未登录", store.supportsSignIn(plugin.id) {
+                                Button("登录插件账户") {
+                                    Task { await updateAccount() }
+                                }
+                                .disabled(isSigningIn || !plugin.isEnabled)
+                            } else if accountLabel != "未登录",
+                                      accountLabel != "正在读取…",
+                                      store.supportsSignOut(plugin.id) {
+                                Button("退出插件账户") {
+                                    Task { await updateAccount() }
+                                }
+                                .disabled(isSigningIn || !plugin.isEnabled)
                             }
-                            .disabled(isSigningIn || !plugin.isEnabled
-                                      || (accountLabel == "未登录"
-                                          ? !store.supportsSignIn(plugin.id)
-                                          : !store.supportsSignOut(plugin.id)))
                             if let error = store.favoriteErrors[plugin.id] {
                                 Text("收藏状态读取失败：\(error)")
                                     .font(Theme.Typography.caption)
