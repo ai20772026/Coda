@@ -238,6 +238,48 @@ struct ExternalPluginStoreTests {
         #expect(!store.isLiked(track))
     }
 
+    @Test @MainActor func myGoPluginCanUseTextEncoderAndEncodeInto() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let pluginID = "mygo-\(UUID().uuidString)"
+        let manifestJSON = #"{"id":"encoder-test","permissions":{"network":[]}}"#
+        let script = """
+        export function search({ query }) {
+          const bytes = new TextEncoder().encode(query);
+          const name = new TextDecoder().decode(bytes);
+          const target = new Uint8Array(4);
+          const partial = new TextEncoder().encodeInto("🎵你", target);
+          if (name !== query || partial.read !== 2 || partial.written !== 4) {
+            throw new Error("TextEncoder UTF-8 encoding failed");
+          }
+          return {
+            tracks: [{
+              id: "encoded-song",
+              name,
+              artists: [{ name: "Artist" }],
+              album: { name: "Album" },
+              duration: 180000
+            }],
+            more: false
+          };
+        }
+        """
+        let plugin = ExternalPlugin(
+            id: pluginID, name: "Encoder test", version: nil, author: nil, sourceURL: nil,
+            script: script,
+            manifest: try JSONDecoder().decode(MyGoPluginManifest.self, from: Data(manifestJSON.utf8)),
+            settings: [], settingValues: [:], isEnabled: true, importedAt: Date()
+        )
+        try JSONEncoder().encode([plugin]).write(to: file)
+        let store = ExternalPluginStore(kind: .myGo, fileURL: file)
+        defer { try? store.remove(pluginID) }
+
+        let pages = await store.searchSongs("你好🎼", limit: 20, offset: 0)
+        let track = try #require(pages.first?.tracks.first)
+        #expect(track.name == "你好🎼")
+    }
+
     @Test @MainActor func searchesAndResolvesMusicFreePluginAudio() async throws {
         let file = FileManager.default.temporaryDirectory
             .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
