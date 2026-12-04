@@ -21,6 +21,8 @@ struct SettingsView: View {
     /// show them in the main content column and push shared destinations.
     private enum SettingsPage: Hashable {
         case licenses
+        case musicFreePlugins
+        case myGoPlugins
     }
 
     private var usesMainColumn: Bool {
@@ -40,6 +42,19 @@ struct SettingsView: View {
         Form {
             Group {
                 MusicAccountsSection(presentation: accountsPresentation)
+
+                Section("插件") {
+                    NavigationLink(value: SettingsPage.musicFreePlugins) {
+                        Label("MusicFree 插件", systemImage: "puzzlepiece.extension")
+                    }
+                    .pageFormNavigationRow()
+
+                    NavigationLink(value: SettingsPage.myGoPlugins) {
+                        Label("MyGo Music 插件", systemImage: "puzzlepiece.extension.fill")
+                    }
+                    .pageFormNavigationRow()
+                }
+
                 #if os(macOS)
 
                 AutoMixSettingsSection()
@@ -154,6 +169,10 @@ struct SettingsView: View {
             switch page {
             case .licenses:
                 OpenSourceLicensesView()
+            case .musicFreePlugins:
+                PluginManagementView(kind: .musicFree)
+            case .myGoPlugins:
+                PluginManagementView(kind: .myGo)
             }
         }
     }

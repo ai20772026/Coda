@@ -211,7 +211,7 @@ final class QueuePrefetcher {
     /// NetEase's own file at the chosen quality. Trials and songs it refuses
     /// are left to playback, which knows how to fall back.
     static func resolveSongURL(track: Track, quality: String) async throws -> QueuePrefetchSource? {
-        await PlatformMusicAPI.shared.restore(track)
+        PlatformMusicAPI.shared.restore(track)
         guard let data = try await NeteaseAPI.songURL(
             ids: [track.id], level: quality,
             providerOverride: PlaybackSourceResolver.provider(for: track)
