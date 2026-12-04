@@ -169,13 +169,13 @@
 
 在「设置」的「音源」分组中可以分别管理 MusicFree 插件、MyGo Music 插件和自定义音源：
 
-- **MusicFree**：从本地文件或 HTTPS 链接导入 JavaScript 插件，可启用、更新、删除，并编辑插件声明的用户变量。启用插件会加入歌曲搜索，播放时调用 `getMediaSource`。
-- **MyGo Music**：从 GitHub 仓库安装插件，按 `plugin.json` 展示并编辑插件设置；密码类设置保存在系统 Keychain。设置页可调用插件的登录、退出和账户接口；搜索、播放、账户收藏状态及收藏操作分别调用插件导出函数。
+- **MusicFree**：从本地文件或 HTTPS 链接导入 JavaScript 插件，可启用、更新、删除，并编辑插件声明的用户变量。插件歌曲、专辑、歌手和歌单参与搜索；播放时调用 `getMusicInfo`、`getMediaSource`，歌词和评论调用插件对应接口（评论只读）；支持导入并播放插件可识别的单曲/歌单链接，专辑、作品和歌单详情支持分页。
+- **MyGo Music**：从 GitHub 仓库安装插件，按 `plugin.json` 展示并编辑插件设置；密码类设置保存在系统 Keychain。设置页可调用插件的登录、退出、账户和设置变更接口；歌曲/专辑/歌手/歌单/节目搜索、播放、插件主页与 Browse、歌词、评论、歌曲收藏、最近播放、歌单管理，以及专辑/歌手/歌单/节目关系操作会调用上游插件接口。支持的列表和详情继续沿用 Coda 播放器、队列及页面。
 - **社区插件商店**：按 MyGo Music 上游约定的 `mygo-music-plugin` GitHub topic 浏览公开仓库，支持关键词搜索、星标排序、分页和一键安装；目录结果缓存一小时。安装前请检查仓库内容并确认信任插件作者。
 
-插件音源作为独立来源加入 Coda 的综合歌曲搜索，不替换现有平台；每首插件歌曲保留插件身份，播放时使用插件返回的 URL 和请求头。MyGo 收藏与 Coda 当前登录的平台账号隔离。MyGo 插件的 `fetch` 按 `plugin.json` 的 `permissions.network` 限制；MusicFree 格式没有网络权限清单，因此可访问任意网络地址。安装前请检查脚本并确认信任来源。
+插件音源作为独立来源加入 Coda 搜索，不替换现有平台；搜索结果按插件来源分组，插件歌曲保留插件身份，播放时使用插件返回的 URL 和请求头。MyGo 收藏与 Coda 当前登录的平台账号隔离。MyGo 插件的 `fetch` 按 `plugin.json` 的 `permissions.network` 限制；MusicFree 格式没有网络权限清单，因此可访问任意网络地址。安装前请检查脚本并确认信任来源。
 
-**兼容范围：**当前接入 MyGo 的歌曲搜索、播放、账户登录/退出和歌曲收藏；暂未接入 MyGo 的专辑、歌手、歌单、节目、评论等其他页面和导出接口。运行时支持单文件 ES 导出、`host.storage`、受权限限制的 `fetch`、`host.openURL` 和本地重定向登录。`webSignIn`、扫码提示 UI、多文件 `import`、`host.spawn` 和 MusicFree 第三方 `require` 模块尚未实现；依赖这些能力的插件可能无法运行。MyGo GitHub 安装目前读取默认分支的 `plugin.json` 与单个入口脚本，不处理上游平台专用 release ZIP/原生二进制；`requestHeaders` 暂不支持 `{storage:key}`、设置值动态 host 和图片请求头。Coda 也尚未实现 MyGo 权限变更确认。插件音源暂不提供 Coda 歌词获取和离线缓存。
+**兼容边界：**Coda 能承载的目录浏览、搜索、列表详情、分页、播放、歌词、评论、收藏及歌单操作已转换为 Coda 页面和播放器行为；具体项目是否提供某项功能，仍取决于插件是否导出对应函数。扫码登录提示已接入 Coda 二维码窗口。MyGo 的远程设备控制、插件原生进程 `host.spawn`、完整的权限变更确认和插件专用图片请求头尚未实现；`webSignIn`、多文件 `import`、MusicFree 第三方 `require` 模块也暂不支持，依赖这些能力的插件可能无法运行。MyGo GitHub 安装目前读取默认分支的 `plugin.json` 与单个入口脚本，不处理上游平台专用 release ZIP/原生二进制；`requestHeaders` 暂不支持 `{storage:key}` 和设置值动态 host。插件歌词使用 Coda 的歌词视图，但不会进入上游原生歌词编辑/贡献流程。
 
 ## 下载
 

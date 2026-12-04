@@ -256,6 +256,7 @@ final class PlayerService: ObservableObject {
     /// toward the stop after five in a row instead of resetting it.
     private var advancingAfterFailure = false
     private var scrobbled = false
+    private var lastPluginPlayedIdentity: String?
     private var reportingBitrate: Int?
     private let historyReporter = PlaybackHistoryReporter()
     private let kugouReporter = KugouPlaybackReporter()
@@ -1183,6 +1184,7 @@ final class PlayerService: ObservableObject {
         scrobbleIfNeeded(completed: false)
         clearEngine()
         releaseCurrentPlaybackResources()
+        lastPluginPlayedIdentity = nil
         currentTrack = track
         playbackAccountID = AccountStore.shared.profile?.userId
         progress = resumeAt
@@ -1762,14 +1764,6 @@ final class PlayerService: ObservableObject {
 
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
-        guard track.externalPlugin == nil else {
-            lyrics = nil
-            lyricsSourceLoading = false
-            lyricsLoadFailed = false
-            lyricsLoad?.task.cancel()
-            lyricsLoad = nil
-            return
-        }
         if let pending = lyricsLoad, pending.trackID == track.id, pending.generation == generation {
             await pending.task.value
             return
@@ -1796,6 +1790,20 @@ final class PlayerService: ObservableObject {
         defer { if lyricsRequestID == requestID { lyricsSourceLoading = false } }
         do {
             guard !usesOfflineQueue else { throw URLError(.notConnectedToInternet) }
+            if source == .automatic, let reference = track.externalPlugin,
+               let pluginLyrics = try await ExternalPluginRegistry.store(for: reference.kind).lyrics(for: track) {
+                guard !Task.isCancelled, lyricsRequestID == requestID,
+                      generation == resolveGeneration, currentTrack?.id == track.id else { return }
+                displayLyrics(pluginLyrics)
+                lyricsSource = source
+                resolvedLyricsSource = .automatic
+                updateLyricsCursor(at: livePlaybackTime)
+                if let scope, SettingsManager.shared.enableAudioCache
+                    || DownloadManager.shared.isDownloaded(trackID: track.id) {
+                    await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: scope)
+                }
+                return
+            }
             let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
                 await MainActor.run {
                     guard let self, self.lyricsRequestID == requestID,
@@ -2085,7 +2093,15 @@ final class PlayerService: ObservableObject {
 
     private func scrobbleStartIfNeeded() {
         guard let track = currentTrack else { return }
-        guard track.externalPlugin == nil else { return }
+        if let reference = track.externalPlugin {
+            guard reference.kind == .myGo, lastPluginPlayedIdentity != reference.identityKey else { return }
+            lastPluginPlayedIdentity = reference.identityKey
+            Task {
+                do { try await ExternalPluginRegistry.myGo.markPlayed(track) }
+                catch { PlaybackJournal.note("MyGo played callback failed: \(error.localizedDescription)") }
+            }
+            return
+        }
         if !isTrial { cloudHistoryReporter.begin(track) }
         kugouReporter.begin(track: track, position: engine.currentPlaybackTime ?? progress)
         guard historySession == nil else { return }

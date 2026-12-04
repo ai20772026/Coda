@@ -202,7 +202,8 @@ struct ExternalPluginStoreTests {
         #expect(track.externalPlugin?.pluginID == pluginID)
         #expect(track.id == ExternalPluginTrackReference.localTrackID(pluginID: pluginID, remoteID: "remote-1"))
         let otherReference = ExternalPluginTrackReference(
-            pluginID: pluginID, kind: .myGo, remoteID: "remote-2", sourceName: "Demo", shareURL: nil)
+            pluginID: pluginID, kind: .myGo, remoteID: "remote-2", sourceName: "Demo",
+            shareURL: nil, payload: nil)
         let otherTrack = Track(
             id: ExternalPluginTrackReference.localTrackID(pluginID: pluginID, remoteID: "remote-2"),
             name: "Other", externalPlugin: otherReference, artists: [],
@@ -265,6 +266,122 @@ struct ExternalPluginStoreTests {
         #expect(stream.url.absoluteString == "https://cdn.example.com/music")
         #expect(stream.headers["X-Music-ID"] == "mf-1")
         #expect(stream.headers["User-Agent"] == "MusicFree Test UA")
+    }
+
+    @Test @MainActor func searchesAndLoadsPluginCatalogDetailsAndLyrics() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let pluginID = "mygo-\(UUID().uuidString)"
+        let manifest = """
+        {"id":"catalog-demo","permissions":{"network":["cdn.example.com"]}}
+        """
+        let script = """
+        const savedAlbums = new Set();
+        const song = { id: "song-1", name: "Catalog Song", artists: [{ id: "artist-1", name: "Artist" }],
+          album: { id: "album-1", name: "Album" }, duration: 180000 };
+        export function search({ kind }) {
+          if (kind === "albums") return { albums: [{ id: "album-1", name: "Album",
+            imageUrl: "https://cdn.example.com/cover.jpg", artists: [{ name: "Artist" }] }], more: false };
+          return {};
+        }
+        export function album({ id }) {
+          return { album: { id, name: "Album", saved: savedAlbums.has(id),
+            artists: [{ name: "Artist" }] }, tracks: [song] };
+        }
+        export function saveAlbum({ id, on }) {
+          if (on) savedAlbums.add(id); else savedAlbums.delete(id);
+        }
+        export function lyrics() {
+          return { lines: [{ start: 0, end: 1000, text: "Hello world",
+            words: [{ start: 0, end: 450, text: "Hello " }, { start: 450, end: 1000, text: "world" }] }],
+            translation: "[00:00.00]你好" };
+        }
+        export function comments() {
+          return { comments: [{ id: "comment-1", author: "Listener", text: "Nice", time: 1000,
+            likes: 2, liked: false }], total: 1, more: false };
+        }
+        export function likeComment() {}
+        export function postComment() {}
+        """
+        let plugin = ExternalPlugin(
+            id: pluginID, name: "Catalog", version: nil, author: nil, sourceURL: nil,
+            script: script,
+            manifest: try JSONDecoder().decode(MyGoPluginManifest.self, from: Data(manifest.utf8)),
+            settings: [], settingValues: [:], isEnabled: true, importedAt: Date()
+        )
+        try JSONEncoder().encode([plugin]).write(to: file)
+        let store = ExternalPluginStore(kind: .myGo, fileURL: file)
+        defer { try? store.remove(pluginID) }
+
+        let results = await store.searchMedia("Album", kind: .album, limit: 12, offset: 0)
+        let reference = try #require(results.first?.items.first?.reference)
+        #expect(reference.remoteID == "album-1")
+        let detail = try await store.loadMedia(reference)
+        #expect(detail.title == "Album")
+        #expect(detail.relationshipEnabled == false)
+        #expect(detail.tracks.map(\.name) == ["Catalog Song"])
+        try await store.setRelationship(for: reference, enabled: true)
+        #expect(try await store.loadMedia(reference).relationshipEnabled == true)
+        let lyrics = try #require(try await store.lyrics(for: detail.tracks[0]))
+        let parsed = LyricsParser.parse(lyrics, track: detail.tracks[0])
+        #expect(parsed.lines.map(\.text) == ["Hello world"])
+        #expect(parsed.lines.first?.translation == "你好")
+        #expect(parsed.lines.first?.words?.count == 2)
+        let comments = try await store.comments(for: detail.tracks[0], offset: 0)
+        let comment = try #require(comments.comments.first)
+        #expect(comment.externalID == "comment-1")
+        #expect(comment.user.nickname == "Listener")
+        try await store.toggleCommentLike(track: detail.tracks[0], comment: comment)
+        try await store.postComment(track: detail.tracks[0], text: "Thanks")
+    }
+
+    @Test @MainActor func loadsMusicFreeAlbumAndLyricFunctions() async throws {
+        let file = FileManager.default.temporaryDirectory
+            .appendingPathComponent("external-plugins-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        let store = ExternalPluginStore(kind: .musicFree, fileURL: file)
+        let script = """
+        module.exports = {
+          async search(query, page, type) {
+            return { data: type === "album" ? [{ id: "album-1", title: "Album", artist: "Artist",
+              artwork: "https://img.example.com/cover.jpg", platform: "Demo" }] : [], isEnd: true };
+          },
+          async getAlbumInfo(item, page) {
+            return { albumItem: item, musicList: [{ id: "song-1", name: "Song", artist: "Artist",
+              album: "Album", duration: 180, platform: "Demo" }], isEnd: true };
+          },
+          async importMusicItem(url) {
+            return { id: "imported-song", name: "Imported", artist: "Artist",
+              album: "Album", duration: 180, platform: "Demo", url };
+          },
+          async importMusicSheet() {
+            return [{ id: "sheet-song", name: "Sheet Song", artist: "Artist",
+              album: "Album", duration: 180, platform: "Demo" }];
+          },
+          async getMusicInfo(item) { return { artwork: "https://img.example.com/detail.jpg" }; },
+          async getLyric(item) { return { rawLrc: "[00:00.00]Hello", translation: "[00:00.00]你好" }; },
+          async getMusicComments(item, page) {
+            return { data: [{ id: "mf-comment", author: "Listener", text: "Good", time: 1000 }],
+              total: 1, isEnd: true };
+          }
+        };
+        """
+        try store.importMusicFree(Data(script.utf8), fileName: "catalog.js")
+
+        let results = await store.searchMedia("Album", kind: .album, limit: 12, offset: 0)
+        let reference = try #require(results.first?.items.first?.reference)
+        let detail = try await store.loadMedia(reference)
+        let track = try #require(detail.tracks.first)
+        let lyrics = try #require(try await store.lyrics(for: track))
+        #expect(detail.title == "Album")
+        #expect(track.name == "Song")
+        #expect(LyricsParser.parse(lyrics, track: track).lines.map(\.text) == ["Hello"])
+        #expect(try await store.importMusicFreeItem(pluginID: store.plugins[0].id,
+            address: "https://music.example.com/song/1").name == "Imported")
+        #expect(try await store.importMusicFreeSheet(pluginID: store.plugins[0].id,
+            address: "https://music.example.com/playlist/1").map(\.name) == ["Sheet Song"])
+        #expect(try await store.comments(for: track, offset: 0).comments.first?.externalID == "mf-comment")
     }
 
     @Test @MainActor func migratesLegacyPasswordSettingsOutOfPluginFile() throws {

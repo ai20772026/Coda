@@ -348,6 +348,7 @@ final class PlayerService: ObservableObject {
     private var currentLyricLRC: String?
     private var consecutiveFailures = 0
     private var scrobbled = false
+    private var lastPluginPlayedIdentity: String?
     private let historyReporter = PlaybackHistoryReporter()
     private let kugouReporter = KugouPlaybackReporter()
     private let cloudHistoryReporter = CloudHistoryReporter()
@@ -1420,6 +1421,7 @@ final class PlayerService: ObservableObject {
         resolvedLyricsSource = nil
         currentLyricLRC = nil
         scrobbled = false
+        lastPluginPlayedIdentity = nil
         historySession = nil
         isPlaying = true
         lyricsCursor.activeIndex = nil
@@ -3085,11 +3087,6 @@ final class PlayerService: ObservableObject {
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
         let scope = offlineAccountScope
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
-        guard track.externalPlugin == nil else {
-            lyrics = nil
-            lyricsSourceLoading = false
-            return
-        }
         let requestID = UUID()
         lyricsRequestID = requestID
         let source = LyricsSource.saved(for: track.id)
@@ -3098,6 +3095,16 @@ final class PlayerService: ObservableObject {
         defer { if lyricsRequestID == requestID { lyricsSourceLoading = false } }
         do {
             guard !usesOfflineQueue else { throw URLError(.notConnectedToInternet) }
+            if source == .automatic, let reference = track.externalPlugin,
+               let pluginLyrics = try await ExternalPluginRegistry.store(for: reference.kind).lyrics(for: track) {
+                guard lyricsRequestID == requestID, generation == resolveGeneration,
+                      currentTrack?.id == track.id else { return }
+                applyLyrics(pluginLyrics)
+                lyricsSource = source
+                resolvedLyricsSource = .automatic
+                if let scope { await OfflineMetadataStore.shared.keepPlaybackData(track: track, scope: scope) }
+                return
+            }
             let selection = try await AlternativeLyricsAPI.resolve(track: track, source: source, onUpdate: { [weak self] interim in
                 await MainActor.run {
                     guard let self, self.lyricsRequestID == requestID,
@@ -3660,7 +3667,15 @@ final class PlayerService: ObservableObject {
     /// point playback actually begins — the cache-hit path and the streaming
     /// path both reach it, and `startPlaying` clears the flag.
     private func scrobbleStartIfNeeded(_ track: Track) {
-        guard track.externalPlugin == nil else { return }
+        if let reference = track.externalPlugin {
+            guard reference.kind == .myGo, lastPluginPlayedIdentity != reference.identityKey else { return }
+            lastPluginPlayedIdentity = reference.identityKey
+            Task {
+                do { try await ExternalPluginRegistry.myGo.markPlayed(track) }
+                catch { PlaybackJournal.note("MyGo played callback failed: \(error.localizedDescription)") }
+            }
+            return
+        }
         if !isTrial { cloudHistoryReporter.begin(track) }
         kugouReporter.begin(track: track, position: engine.position(of: activeDeck))
         guard historySession == nil else { return }

@@ -23,11 +23,12 @@ struct SongComment: Decodable, Identifiable, Equatable {
     var likedCount: Int
     var liked: Bool
     let beReplied: [Reply]
+    let externalID: String?
     var id: Int { commentId }
     var date: Date { Date(timeIntervalSince1970: time / 1000) }
 
     private enum CodingKeys: String, CodingKey {
-        case commentId, user, content, time, likedCount, liked, beReplied
+        case commentId, user, content, time, likedCount, liked, beReplied, externalID
     }
 
     init(from decoder: Decoder) throws {
@@ -40,6 +41,7 @@ struct SongComment: Decodable, Identifiable, Equatable {
         likedCount = try c.decodeIfPresent(Int.self, forKey: .likedCount) ?? 0
         liked = try c.decodeIfPresent(Bool.self, forKey: .liked) ?? false
         beReplied = try c.decodeIfPresent([Reply].self, forKey: .beReplied) ?? []
+        externalID = try c.decodeIfPresent(String.self, forKey: .externalID)
     }
 }
 
@@ -51,6 +53,14 @@ struct SongCommentsPage: Decodable {
     let hasMore: Bool?
 
     private enum CodingKeys: String, CodingKey { case comments, hotComments, total, more, hasMore }
+
+    init(comments: [SongComment], hotComments: [SongComment], total: Int?, more: Bool?, hasMore: Bool?) {
+        self.comments = comments
+        self.hotComments = hotComments
+        self.total = total
+        self.more = more
+        self.hasMore = hasMore
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)

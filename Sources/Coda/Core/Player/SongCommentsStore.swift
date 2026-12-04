@@ -21,6 +21,7 @@ final class SongCommentsStore: ObservableObject {
     @Published var replyingTo: SongComment?
 
     private let loader: Loader
+    private let pluginTrack: Track?
     private var generation = UUID()
     private var offset = 0
     private var before: Double = 0
@@ -32,7 +33,23 @@ final class SongCommentsStore: ObservableObject {
     }) {
         self.trackID = trackID
         self.loader = loader
+        pluginTrack = nil
     }
+
+    init(track: Track) {
+        trackID = track.id
+        pluginTrack = track.externalPlugin == nil ? nil : track
+        loader = { _, _, offset, _ in
+            guard let reference = track.externalPlugin else {
+                return try await NeteaseAPI.songComments(id: track.id, sort: .hot, offset: offset, before: 0)
+            }
+            return try await ExternalPluginRegistry.store(for: reference.kind)
+                .comments(for: track, offset: offset)
+        }
+    }
+
+    var supportsPluginActions: Bool { pluginTrack?.externalPlugin?.kind == .myGo }
+    var isPluginTrack: Bool { pluginTrack != nil }
 
     func select(_ sort: SongCommentSort) async {
         guard self.sort != sort else { return }
@@ -116,6 +133,21 @@ final class SongCommentsStore: ObservableObject {
 
     func toggleLike(_ comment: SongComment) async {
         guard !busyCommentIDs.contains(comment.id) else { return }
+        if let track = pluginTrack, let reference = track.externalPlugin {
+            busyCommentIDs.insert(comment.id)
+            defer { busyCommentIDs.remove(comment.id) }
+            do {
+                try await ExternalPluginRegistry.store(for: reference.kind)
+                    .toggleCommentLike(track: track, comment: comment)
+                if let index = comments.firstIndex(where: { $0.id == comment.id }) {
+                    comments[index].liked = !comment.liked
+                    comments[index].likedCount = max(0, comment.likedCount + (comment.liked ? -1 : 1))
+                }
+            } catch {
+                actionError = error.localizedDescription
+            }
+            return
+        }
         let authentication = NeteaseClient.shared.authenticationFingerprint
         busyCommentIDs.insert(comment.id)
         defer { busyCommentIDs.remove(comment.id) }
@@ -137,6 +169,20 @@ final class SongCommentsStore: ObservableObject {
     func send() async -> Bool {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !isSubmitting else { return false }
+        if let track = pluginTrack, let reference = track.externalPlugin {
+            isSubmitting = true
+            defer { isSubmitting = false }
+            do {
+                try await ExternalPluginRegistry.store(for: reference.kind).postComment(track: track, text: text)
+                draft = ""
+                replyingTo = nil
+                await reload()
+                return true
+            } catch {
+                actionError = error.localizedDescription
+                return false
+            }
+        }
         let authentication = NeteaseClient.shared.authenticationFingerprint
         let replyID = replyingTo?.id
         isSubmitting = true

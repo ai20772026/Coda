@@ -8,9 +8,16 @@ struct ExternalPluginTrackReference: Codable, Hashable, Sendable {
     let remoteID: String
     let sourceName: String
     let shareURL: URL?
+    let payload: String?
 
     var identityKey: String {
         "\(kind.rawValue):\(pluginID):\(remoteID)"
+    }
+
+    var isEpisode: Bool {
+        guard let payload, let data = payload.data(using: .utf8),
+              let value = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        return value["showId"] != nil || value["showID"] != nil
     }
 
     static func localTrackID(pluginID: String, remoteID: String) -> Int {

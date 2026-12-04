@@ -971,7 +971,13 @@ struct SearchView: View {
                     playlistCards(model.playlists.prefix(visibleCount))
                 }
             }
-            if currentEmpty, !model.isLoading {
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .artist, compact: true)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .album, compact: true)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .playlist, compact: true)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .show, compact: true)
+            if currentEmpty, !model.isLoading,
+               !ExternalPluginRegistry.musicFree.plugins.contains(where: \.isEnabled),
+               !ExternalPluginRegistry.myGo.plugins.contains(where: \.isEnabled) {
                 EmptyStateView(icon: "magnifyingglass", title: "没有找到相关结果")
                     .frame(minHeight: 300)
             }
@@ -991,20 +997,19 @@ struct SearchView: View {
                 artistCards(model.artists)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .artist)
         case .albums:
             CardGrid {
                 albumCards(model.albums)
             }
             .padding(.horizontal, Theme.Layout.contentInset)
+            ExternalPluginCatalogSearchView(query: model.query, mediaKind: .album)
         case .playlists:
             VStack(spacing: Theme.Spacing.section) {
                 playlistPlatformPicker
                 if model.isLoading {
                     ProgressView().frame(maxWidth: .infinity).padding()
-                } else if model.playlists.isEmpty {
-                    EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
-                        .frame(minHeight: 300)
-                } else {
+                } else if !model.playlists.isEmpty {
                     CardGrid {
                         playlistCards(model.playlists) {
                             Task { await model.loadMorePlaylists() }
@@ -1012,7 +1017,12 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, Theme.Layout.contentInset)
                     playlistPageFooter
+                } else if !ExternalPluginRegistry.musicFree.plugins.contains(where: \.isEnabled),
+                          !ExternalPluginRegistry.myGo.plugins.contains(where: \.isEnabled) {
+                    EmptyStateView(icon: "music.note.list", title: "没有找到相关歌单")
+                        .frame(minHeight: 300)
                 }
+                ExternalPluginCatalogSearchView(query: model.query, mediaKind: .playlist)
             }
         }
     }

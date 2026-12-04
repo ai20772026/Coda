@@ -71,7 +71,8 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         completionHandler(request)
     }
 
-    func invoke(_ function: String, arguments: [Any], timeout: TimeInterval = 30) async throws -> String {
+    func invoke(_ function: String, arguments: [Any], timeout: TimeInterval = 30,
+                optional: Bool = false) async throws -> String {
         guard plugin.isEnabled else { throw RuntimeError.disabled }
         guard let encoded = Self.json(arguments) else { throw RuntimeError.failed("插件参数无法序列化") }
         let id = UUID().uuidString
@@ -84,7 +85,8 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
                 do {
                     let context = try prepareContext()
                     calls[id] = continuation
-                    context.objectForKeyedSubscript("__coda_invoke")?.call(withArguments: [function, encoded, id])
+                    context.objectForKeyedSubscript("__coda_invoke")?
+                        .call(withArguments: [function, encoded, id, optional])
                     if let exception = takeException(context) {
                         finish(id, .failure(RuntimeError.failed(exception)))
                         return
@@ -189,6 +191,17 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
             return true
         }
         context.setObject(openURL, forKeyedSubscript: "__coda_open_url" as NSString)
+        let signInPrompt: @convention(block) (String) -> Void = { [pluginID = plugin.id] raw in
+            guard let data = raw.data(using: .utf8),
+                  (try? JSONSerialization.jsonObject(with: data)) is [String: Any] else { return }
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(
+                    name: .externalPluginSignInPrompt,
+                    object: nil,
+                    userInfo: ["pluginID": pluginID, "prompt": raw])
+            }
+        }
+        context.setObject(signInPrompt, forKeyedSubscript: "__coda_sign_in_prompt" as NSString)
         let md5: @convention(block) (String) -> String = { text in
             Insecure.MD5.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
         }
@@ -558,8 +571,8 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
           __coda_wait_redirect(id, JSON.stringify(options || {}));
         });
       };
-      globalThis.__coda_host.signInPrompt = function() {
-        throw new Error("此 Coda 版本尚不支持 MyGo 扫码登录提示");
+      globalThis.__coda_host.signInPrompt = function(prompt) {
+        __coda_sign_in_prompt(JSON.stringify(prompt || {}));
       };
       globalThis.__coda_host.webSignIn = function() {
         return Promise.reject(new Error("此 Coda 版本尚不支持 MyGo 内嵌网页登录"));
@@ -693,11 +706,17 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         pending.delete(id);
         callback.reject(new Error(message));
       };
-      globalThis.__coda_invoke = function(name, encoded, id) {
+      globalThis.__coda_invoke = function(name, encoded, id, optional) {
         try {
           const root = globalThis.__coda_plugin;
           const fn = root && root[name];
-          if (typeof fn !== "function") throw new Error("插件未实现 " + name);
+          if (typeof fn !== "function") {
+            if (optional) {
+              __coda_complete(id, JSON.stringify({ value: "null" }));
+              return;
+            }
+            throw new Error("插件未实现 " + name);
+          }
           const args = JSON.parse(encoded);
           Promise.resolve(fn.apply(root, args)).then(function(value) {
             __coda_complete(id, JSON.stringify({ value: JSON.stringify(value === undefined ? null : value) }));
