@@ -117,6 +117,28 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         }
     }
 
+    func fetchUTF8Text(_ address: String) async throws -> String {
+        guard let url = URL(string: address),
+              let host = url.host?.lowercased(),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              permits(host: host) else {
+            throw RuntimeError.failed("插件歌词下载地址超出网络权限")
+        }
+        var request = URLRequest(url: url, timeoutInterval: 3)
+        request.setValue("Coda/1.0", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw RuntimeError.failed("插件歌词下载失败（HTTP \(status)）")
+        }
+        guard data.count <= 4 * 1024 * 1024,
+              var text = String(data: data, encoding: .utf8) else {
+            throw RuntimeError.failed("插件歌词不是有效的 UTF-8 文本")
+        }
+        if text.first == "\u{FEFF}" { text.removeFirst() }
+        return text
+    }
+
     static func removeStorage(pluginID: String) throws {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -517,6 +539,116 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
         })();
         """
     }
+
+    private static let textDecoderCompatibility = #"""
+    if (typeof globalThis.TextDecoder !== "function") {
+      (function() {
+        function CodaTextDecoder(label, options) {
+          const encoding = String(label == null ? "utf-8" : label).trim().toLowerCase().replace(/_/g, "-");
+          if (encoding !== "utf-8" && encoding !== "utf8" && encoding !== "unicode-1-1-utf-8") {
+            throw new RangeError("TextDecoder supports UTF-8 only");
+          }
+          options = options || {};
+          this.encoding = "utf-8";
+          this.fatal = !!options.fatal;
+          this.ignoreBOM = !!options.ignoreBOM;
+          this._pending = [];
+          this._streaming = false;
+          this._bomSeen = false;
+        }
+        CodaTextDecoder.prototype.decode = function(input, options) {
+          options = options || {};
+          const stream = !!options.stream;
+          if (!this._streaming) this._bomSeen = false;
+          let bytes = [];
+          if (input != null) {
+            if (input instanceof ArrayBuffer) {
+              bytes = Array.prototype.slice.call(new Uint8Array(input));
+            } else if (ArrayBuffer.isView(input)) {
+              bytes = Array.prototype.slice.call(
+                new Uint8Array(input.buffer, input.byteOffset, input.byteLength)
+              );
+            } else {
+              throw new TypeError("TextDecoder input must be an ArrayBuffer or view");
+            }
+          }
+          bytes = this._pending.concat(bytes);
+          this._pending = [];
+          let output = "";
+          const replacement = () => {
+            if (this.fatal) throw new TypeError("The encoded data was not valid UTF-8");
+            output += "\ufffd";
+          };
+          let index = 0;
+          while (index < bytes.length) {
+            const first = bytes[index];
+            if (first <= 0x7f) {
+              output += String.fromCharCode(first);
+              index++;
+              continue;
+            }
+            let extra = 0;
+            let point = 0;
+            if (first >= 0xc2 && first <= 0xdf) {
+              extra = 1;
+              point = first & 0x1f;
+            } else if (first >= 0xe0 && first <= 0xef) {
+              extra = 2;
+              point = first & 0x0f;
+            } else if (first >= 0xf0 && first <= 0xf4) {
+              extra = 3;
+              point = first & 0x07;
+            } else {
+              replacement();
+              index++;
+              continue;
+            }
+            let invalidAt = -1;
+            const available = Math.min(extra, bytes.length - index - 1);
+            for (let offset = 1; offset <= available; offset++) {
+              const next = bytes[index + offset];
+              const invalidContinuation = next < 0x80 || next > 0xbf;
+              const invalidBoundary = offset === 1 && (
+                (first === 0xe0 && next < 0xa0) || (first === 0xed && next > 0x9f)
+                || (first === 0xf0 && next < 0x90) || (first === 0xf4 && next > 0x8f)
+              );
+              if (invalidContinuation || invalidBoundary) {
+                invalidAt = index + offset;
+                break;
+              }
+            }
+            if (invalidAt >= 0) {
+              replacement();
+              index = invalidAt;
+              continue;
+            }
+            if (available < extra) {
+              if (stream) this._pending = bytes.slice(index);
+              else replacement();
+              break;
+            }
+            for (let offset = 1; offset <= extra; offset++) {
+              point = (point << 6) | (bytes[index + offset] & 0x3f);
+            }
+            if (point <= 0xffff) {
+              output += String.fromCharCode(point);
+            } else {
+              point -= 0x10000;
+              output += String.fromCharCode(0xd800 + (point >> 10), 0xdc00 + (point & 0x3ff));
+            }
+            index += extra + 1;
+          }
+          if (!this._bomSeen && output.length) {
+            this._bomSeen = true;
+            if (!this.ignoreBOM && output.charCodeAt(0) === 0xfeff) output = output.slice(1);
+          }
+          this._streaming = stream;
+          return output;
+        };
+        globalThis.TextDecoder = CodaTextDecoder;
+      })();
+    }
+    """#
 
     private static let musicFreeHTMLCompatibility = #"""
     const htmlEntities = {
@@ -1183,6 +1315,7 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
 
     private static let bridge = #"""
     (function() {
+      \#(textDecoderCompatibility)
       const pending = new Map();
       let next = 0;
       const storage = globalThis.__coda_host.storage;
