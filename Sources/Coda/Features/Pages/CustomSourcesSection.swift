@@ -127,6 +127,27 @@ final class CustomSourcesPresentation: ObservableObject {
     }
 }
 
+struct CustomSourcesManagementView: View {
+    @StateObject private var presentation = CustomSourcesPresentation()
+    @StateObject private var fileImporter = FilePicker()
+    #if os(iOS)
+    @State private var editMode: EditMode = .inactive
+    #endif
+
+    var body: some View {
+        Form {
+            CustomSourcesSection(presentation: presentation)
+        }
+        .pageFormStyle()
+        .modifier(CustomSourcesPresenter(presentation: presentation))
+        .filePickerHost(fileImporter)
+        #if os(iOS)
+        .environment(\.editMode, $editMode)
+        #endif
+        .navigationTitle("自定义音源")
+    }
+}
+
 /// Settings → 自定义音源: scripts the user imports in the LX Music custom-source
 /// format. Coda ships none; enabled scripts are tried, top to bottom, before
 /// the platform accounts when a track cannot play on its own platform.
@@ -174,26 +195,6 @@ struct CustomSourcesSection: View {
                     actionLabel(store.isMeasuringLatency ? "正在检测延迟…" : "检测延迟", systemImage: "speedometer")
                 }
 
-                struct CustomSourcesManagementView: View {
-                    @StateObject private var presentation = CustomSourcesPresentation()
-                    @StateObject private var fileImporter = FilePicker()
-                    #if os(iOS)
-                    @State private var editMode: EditMode = .inactive
-                    #endif
-
-                    var body: some View {
-                        Form {
-                            CustomSourcesSection(presentation: presentation)
-                        }
-                        .pageFormStyle()
-                        .modifier(CustomSourcesPresenter(presentation: presentation))
-                        .filePickerHost(fileImporter)
-                        #if os(iOS)
-                        .environment(\.editMode, $editMode)
-                        #endif
-                        .navigationTitle("自定义音源")
-                    }
-                }
                 .modifier(AccountActionStyle())
                 .disabled(store.isMeasuringLatency)
             }

@@ -978,8 +978,13 @@ final class ExternalPluginStore: ObservableObject {
         guard let raw = try await invokeOptional(plugin, function: "importMusicSheet", arguments: [address]) else {
             throw ExternalPluginRuntime.RuntimeError.unsupported("MusicFree 导入歌单")
         }
-        let values = (try? Self.array(from: raw))
-            ?? (try Self.object(from: raw)["musicList"] as? [[String: Any]] ?? [])
+        let values: [[String: Any]]
+        if let array = try? Self.array(from: raw) {
+            values = array
+        } else {
+            let object = try Self.object(from: raw)
+            values = object["musicList"] as? [[String: Any]] ?? []
+        }
         let tracks = values.compactMap {
             Self.track($0, plugin: plugin, kind: .musicFree, durationInMilliseconds: false)
         }

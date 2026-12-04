@@ -478,8 +478,8 @@ final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked 
     }
 
     private static func myGoBootstrap(_ source: String) throws -> String {
-        if source.range(of: #"^\s*import\s|^\s*export\s+\*|\bimport\s*\("#,
-                        options: [.regularExpression, .anchorsMatchLines]) != nil {
+        if source.range(of: #"(?m)^\s*import\s|^\s*export\s+\*|\bimport\s*\("#,
+                        options: .regularExpression) != nil {
             throw RuntimeError.unsupported("MyGo 多文件 import")
         }
         guard let module = myGoModule(source) else { throw RuntimeError.failed("MyGo 插件没有可用导出") }

@@ -56,7 +56,7 @@ struct ExternalPluginBrowseView: View {
     private func sectionView(_ section: ExternalPluginBrowseSection) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.control) {
             if !section.title.isEmpty {
-                SectionHeader(title: section.title)
+                SectionHeader(title: LocalizedStringKey(section.title))
                     .padding(.horizontal, Theme.Layout.contentInset)
             }
             if !section.tracks.isEmpty {

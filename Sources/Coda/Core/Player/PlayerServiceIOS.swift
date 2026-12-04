@@ -1462,7 +1462,7 @@ final class PlayerService: ObservableObject {
             ? url : NeteaseCDNHost.preferred(for: url)
 
         return await installResolvedAsset(
-            AVURLAsset(url: remote, options: headers.isEmpty ? nil : [AVURLAssetHTTPHeaderFieldsKey: headers]),
+            AVURLAsset(url: remote, options: headers.isEmpty ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]),
             for: track, generation: generation,
             durationMS: durationMS, remoteURL: remote.isFileURL || track.externalPlugin != nil ? nil : remote,
             resumeAt: resumeAt, requestHeaders: headers
@@ -2098,7 +2098,7 @@ final class PlayerService: ObservableObject {
             lastPluginPlayedIdentity = reference.identityKey
             Task {
                 do { try await ExternalPluginRegistry.myGo.markPlayed(track) }
-                catch { PlaybackJournal.note("MyGo played callback failed: \(error.localizedDescription)") }
+                catch { NSLog("MyGo played callback failed: %@", error.localizedDescription) }
             }
             return
         }

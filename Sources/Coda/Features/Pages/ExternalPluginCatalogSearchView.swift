@@ -24,7 +24,7 @@ struct ExternalPluginCatalogSearchView: View {
                             pluginPage(page)
                         } else if let error = page.error {
                             VStack(alignment: .leading, spacing: Theme.Spacing.small) {
-                                SectionHeader(title: page.source)
+                                SectionHeader(title: LocalizedStringKey(page.source))
                                     .padding(.horizontal, Theme.Layout.contentInset)
                                 ErrorStateView(message: error) {
                                     Task { await loadMore(page) }
@@ -44,7 +44,7 @@ struct ExternalPluginCatalogSearchView: View {
     @ViewBuilder
     private func pluginPage(_ page: ExternalPluginCatalogPage) -> some View {
         VStack(alignment: .leading, spacing: Theme.Spacing.control) {
-            SectionHeader(title: page.source)
+            SectionHeader(title: LocalizedStringKey(page.source))
                 .padding(.horizontal, Theme.Layout.contentInset)
             if compact {
                 ScrollView(.horizontal, showsIndicators: false) {
