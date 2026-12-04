@@ -516,9 +516,12 @@ final class PlayerService: ObservableObject {
               context: PlayContext? = nil, allowsMixedProviders: Bool = false) {
         guard !tracks.isEmpty else { return }
         let provider = MusicProviderContext.shared.current
-        guard allowsMixedProviders || tracks.allSatisfy({
-            ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue
-        }) else {
+        let isSinglePluginQueue = tracks.allSatisfy { $0.externalPlugin?.pluginID == tracks.first?.externalPlugin?.pluginID }
+            && tracks.first?.externalPlugin != nil
+        let isCurrentProviderQueue = tracks.allSatisfy {
+            $0.externalPlugin == nil && ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue
+        }
+        guard allowsMixedProviders || isSinglePluginQueue || isCurrentProviderQueue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
@@ -821,6 +824,10 @@ final class PlayerService: ObservableObject {
         settings.alwaysHighestAudioQuality = alwaysHighest
         if let quality { settings.audioQuality = quality }
         guard let track = currentTrack else { return }
+        guard track.externalPlugin == nil else {
+            ToastCenter.shared.show("插件音源音质由插件控制，设置将在下次播放时使用")
+            return
+        }
         guard !usesOfflineQueue else {
             ToastCenter.shared.show("音质偏好已保存，联网播放时生效")
             return
@@ -1353,10 +1360,13 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        guard allowsMixedProviderQueue
+        guard allowsMixedProviderQueue || track.externalPlugin != nil
                 || (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
+        }
+        if track.externalPlugin != nil {
+            Task { await AccountStore.shared.refreshExternalFavoriteStatus(for: [track]) }
         }
         fmLoadID = nil
         cancelQishuiFeedLoad()
@@ -1438,6 +1448,7 @@ final class PlayerService: ObservableObject {
 
     private struct ResolvedSource {
         let url: URL
+        let requestHeaders: [String: String]
         let key: EngineAudioCache.Key
         let level: String?
         let qishuiQualityOption: AudioQualityOption?
@@ -1465,11 +1476,17 @@ final class PlayerService: ObservableObject {
         let attempted = resolution.attemptedSources
         guard let url = resolution.url else { return nil }
         let level = data?.resolvedAudioQuality?.rawValue ?? data?.level ?? unblock?.quality?.rawValue
-        let ext = url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased()
+            ?? (track.externalPlugin == nil ? nil : SettingsManager.shared.preferredPlaybackQuality.rawValue)
+        let responseType = resolution.formatHint?.lowercased()
+        let ext = responseType.flatMap { ["mp3", "flac", "ogg", "wav", "m4a", "aac"].contains($0) ? $0 : nil }
+            ?? (url.pathExtension.isEmpty ? "mp3" : url.pathExtension.lowercased())
         return ResolvedSource(
             url: url,
+            requestHeaders: resolution.requestHeaders,
             key: EngineAudioCache.Key(trackID: track.id, level: level ?? (isNetease && unblock == nil ? "unknown" : quality),
-                                source: unblock.map { "unblock:\($0.id.rawValue)" } ?? track.platformSong?.source.rawValue ?? "netease",
+                                source: track.externalPlugin.map { "plugin:\($0.pluginID)" }
+                                    ?? unblock.map { "unblock:\($0.id.rawValue)" }
+                                    ?? track.platformSong?.source.rawValue ?? "netease",
                                 fileExtension: ext),
             level: level,
             qishuiQualityOption: track.platformSong?.source == .qishui ? data?.qishuiQualityOption : nil,
@@ -1560,6 +1577,27 @@ final class PlayerService: ObservableObject {
         }
 
         let key = resolved.key
+        if track.externalPlugin != nil {
+            currentCacheKey = nil
+            currentRemoteURL = resolved.url
+            let partURL = FileManager.default.temporaryDirectory
+                .appendingPathComponent("coda-plugin-\(track.id)-\(UUID().uuidString).part")
+            deckLoaded = true
+            isBuffering = true
+            engine.startStreaming(from: resolved.url, formatHint: key.fileExtension,
+                                  writingTo: partURL, on: activeDeck,
+                                  headers: resolved.requestHeaders, preserveHost: true,
+                                  mirrorEnabled: false)
+            engine.play(deck: activeDeck, from: 0)
+            isPlaying = true
+            AudioSpectrum.shared.markTapped()
+            scrobbleStartIfNeeded(track)
+            if let time = resolved.durationMS, time > 0 {
+                duration = TimeInterval(time) / 1000
+                NowPlayingManager.shared.updateMetadata(for: track, duration: duration)
+            }
+            return
+        }
         currentCacheKey = resolved.isTrial ? nil : key
         currentRemoteURL = resolved.url
 
@@ -1822,6 +1860,7 @@ final class PlayerService: ObservableObject {
     /// (Re)start the pipeline for the current auto-advance target. Call after
     /// playback starts and whenever the upcoming list changes.
     private func schedulePrefetch() {
+        guard currentTrack?.externalPlugin == nil else { return }
         // AutoMix order decides *which* track is next, and until it has there
         // is nothing to prefetch: committing to the list's answer now would
         // download the wrong song and arm it before the choice was made.
@@ -3046,6 +3085,11 @@ final class PlayerService: ObservableObject {
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
         let scope = offlineAccountScope
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+        guard track.externalPlugin == nil else {
+            lyrics = nil
+            lyricsSourceLoading = false
+            return
+        }
         let requestID = UUID()
         lyricsRequestID = requestID
         let source = LyricsSource.saved(for: track.id)
@@ -3607,6 +3651,7 @@ final class PlayerService: ObservableObject {
 
 
     private func samplePlaybackReporting(position: TimeInterval, advancing: Bool) {
+        guard currentTrack?.externalPlugin == nil else { return }
         kugouReporter.sample(position: position, advancing: advancing)
         cloudHistoryReporter.sample(position: position, advancing: advancing)
     }
@@ -3615,6 +3660,7 @@ final class PlayerService: ObservableObject {
     /// point playback actually begins — the cache-hit path and the streaming
     /// path both reach it, and `startPlaying` clears the flag.
     private func scrobbleStartIfNeeded(_ track: Track) {
+        guard track.externalPlugin == nil else { return }
         if !isTrial { cloudHistoryReporter.begin(track) }
         kugouReporter.begin(track: track, position: engine.position(of: activeDeck))
         guard historySession == nil else { return }
@@ -4297,8 +4343,17 @@ final class PlayerService: ObservableObject {
         if let session = state.session {
             do {
                 try session.validate()
-                guard session.allowsMixedProviders
-                        || (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
+                let isSinglePluginQueue = !session.queue.isEmpty
+                    && session.queue.allSatisfy {
+                        $0.externalPlugin?.pluginID == session.currentTrack.externalPlugin?.pluginID
+                    }
+                    && session.currentTrack.externalPlugin != nil
+                let isCurrentProviderQueue = session.queue.allSatisfy {
+                    $0.externalPlugin == nil
+                        && ($0.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue
+                }
+                guard session.allowsMixedProviders || isSinglePluginQueue
+                        || isCurrentProviderQueue else {
                     recentContexts = []
                     return
                 }

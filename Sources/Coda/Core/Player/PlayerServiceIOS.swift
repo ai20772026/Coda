@@ -460,9 +460,13 @@ final class PlayerService: ObservableObject {
         guard !tracks.isEmpty else { return }
         let provider = MusicProviderContext.shared.current
         let isBilibiliQueue = tracks.allSatisfy { $0.platformSong?.source == .bilibili }
-        guard allowsMixedProviders || isBilibiliQueue || tracks.allSatisfy({
-            ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue
-        }) else {
+        let isSinglePluginQueue = tracks.allSatisfy {
+            $0.externalPlugin?.pluginID == tracks.first?.externalPlugin?.pluginID
+        } && tracks.first?.externalPlugin != nil
+        let isCurrentProviderQueue = tracks.allSatisfy {
+            $0.externalPlugin == nil && ($0.platformSong?.source.rawValue ?? "netease") == provider.rawValue
+        }
+        guard allowsMixedProviders || isBilibiliQueue || isSinglePluginQueue || isCurrentProviderQueue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
         }
@@ -671,6 +675,10 @@ final class PlayerService: ObservableObject {
         settings.alwaysHighestAudioQuality = alwaysHighest
         if let quality { settings.audioQuality = quality }
         guard let track = currentTrack else { return }
+        guard track.externalPlugin == nil else {
+            ToastCenter.shared.show("插件音源音质由插件控制，设置将在下次播放时使用")
+            return
+        }
         guard networkState.connected else {
             ToastCenter.shared.show("音质偏好已保存，联网播放时生效")
             return
@@ -1154,10 +1162,13 @@ final class PlayerService: ObservableObject {
 
     private func startPlaying(_ track: Track,
                               localLease: OfflinePlaybackLease? = nil, resumeAt: TimeInterval = 0) {
-        guard allowsMixedProviderQueue || track.platformSong?.source == .bilibili
+        guard allowsMixedProviderQueue || track.externalPlugin != nil || track.platformSong?.source == .bilibili
                 || (track.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
             ToastCenter.shared.show("请先切换到歌曲所属的音乐平台")
             return
+        }
+        if track.externalPlugin != nil {
+            Task { await AccountStore.shared.refreshExternalFavoriteStatus(for: [track]) }
         }
         fmLoadID = nil
         cancelQishuiFeedLoad()
@@ -1227,6 +1238,29 @@ final class PlayerService: ObservableObject {
                                 skipsLocalCopies: Bool = false,
                                 resumeAt: TimeInterval = 0) async {
         let settings = SettingsManager.shared
+        if let reference = track.externalPlugin {
+            do {
+                let stream = try await ExternalPluginRegistry.store(for: reference.kind)
+                    .resolveStream(for: track, quality: settings.preferredPlaybackQuality.rawValue)
+                guard generation == resolveGeneration else { return }
+                servedQuality = settings.preferredPlaybackQuality.rawValue
+                reportingBitrate = stream.2.map { $0 / 1000 }
+                isTrial = false
+                currentUnblockSourceID = nil
+                unblockSource = nil
+                let result = await loadResolvedURL(track, url: stream.0, durationMS: nil,
+                    generation: generation, resumeAt: resumeAt, headers: stream.1)
+                if case .failed = result, generation == resolveGeneration {
+                    isPlaying = false
+                    ToastCenter.shared.show("插件音源无法播放")
+                }
+            } catch {
+                guard generation == resolveGeneration else { return }
+                isPlaying = false
+                ToastCenter.shared.show(error.localizedDescription)
+            }
+            return
+        }
         // Resolve the real highest tier before choosing a local cache key. A
         // lower-tier prefetch must never silently override "always highest".
         // Qishui decrypts a whole file per request, so it is asked only once nothing local plays.
@@ -1418,15 +1452,18 @@ final class PlayerService: ObservableObject {
         url: URL,
         durationMS: Int?,
         generation: Int,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        headers: [String: String] = [:]
     ) async -> ResolvedURLLoadResult {
         // Skip a CDN host that just failed to connect (see NeteaseCDNHost).
-        let remote = url.isFileURL || track.platformSong?.source == .bilibili
+        let remote = url.isFileURL || track.externalPlugin != nil || track.platformSong?.source == .bilibili
             ? url : NeteaseCDNHost.preferred(for: url)
 
         return await installResolvedAsset(
-            AVURLAsset(url: remote), for: track, generation: generation,
-            durationMS: durationMS, remoteURL: remote.isFileURL ? nil : remote, resumeAt: resumeAt
+            AVURLAsset(url: remote, options: headers.isEmpty ? nil : [AVURLAssetHTTPHeaderFieldsKey: headers]),
+            for: track, generation: generation,
+            durationMS: durationMS, remoteURL: remote.isFileURL || track.externalPlugin != nil ? nil : remote,
+            resumeAt: resumeAt, requestHeaders: headers
         )
     }
 
@@ -1483,7 +1520,8 @@ final class PlayerService: ObservableObject {
         remoteURL: URL? = nil,
         cacheLease: UUID? = nil,
         offlineLease: OfflinePlaybackLease? = nil,
-        resumeAt: TimeInterval = 0
+        resumeAt: TimeInterval = 0,
+        requestHeaders: [String: String] = [:]
     ) async -> ResolvedURLLoadResult {
         guard generation == resolveGeneration else {
             if let cacheLease { releaseAudioCacheLease(cacheLease) }
@@ -1554,8 +1592,9 @@ final class PlayerService: ObservableObject {
         zzTrace("install start=\(initialPosition) resumeAt=\(resumeAt) file=\(asset.url.isFileURL) ext=\(asset.url.pathExtension)")
         let extendedBuffer = !asset.url.isFileURL
             && ["lossless", "hires", "jyeffect", "sky", "jymaster"].contains(servedQuality ?? "")
-        let headers = track.platformSong?.source == .bilibili
+        var headers = track.platformSong?.source == .bilibili
             ? BilibiliIOSAPI.shared.playerHeaders() : [:]
+        headers.merge(requestHeaders) { _, pluginHeader in pluginHeader }
         let loaded = await engine.load(asset.url, identifier: track.id, startAt: initialPosition,
                                        autoplay: isPlaying, bufferDuration: extendedBuffer ? 16 : 8,
                                        headers: headers)
@@ -1723,6 +1762,14 @@ final class PlayerService: ObservableObject {
 
     private func loadLyrics(for track: Track, generation: Int, userInitiated: Bool = false) async {
         guard generation == resolveGeneration, currentTrack?.id == track.id else { return }
+        guard track.externalPlugin == nil else {
+            lyrics = nil
+            lyricsSourceLoading = false
+            lyricsLoadFailed = false
+            lyricsLoad?.task.cancel()
+            lyricsLoad = nil
+            return
+        }
         if let pending = lyricsLoad, pending.trackID == track.id, pending.generation == generation {
             await pending.task.value
             return
@@ -2031,12 +2078,14 @@ final class PlayerService: ObservableObject {
 
 
     private func samplePlaybackReporting(position: TimeInterval, advancing: Bool) {
+        guard currentTrack?.externalPlugin == nil else { return }
         kugouReporter.sample(position: position, advancing: advancing)
         cloudHistoryReporter.sample(position: position, advancing: advancing)
     }
 
     private func scrobbleStartIfNeeded() {
         guard let track = currentTrack else { return }
+        guard track.externalPlugin == nil else { return }
         if !isTrial { cloudHistoryReporter.begin(track) }
         kugouReporter.begin(track: track, position: engine.currentPlaybackTime ?? progress)
         guard historySession == nil else { return }
@@ -2232,8 +2281,17 @@ final class PlayerService: ObservableObject {
                 try session.validate()
                 let isBilibiliQueue = !session.queue.isEmpty
                     && session.queue.allSatisfy { $0.platformSong?.source == .bilibili }
+                let isSinglePluginQueue = !session.queue.isEmpty
+                    && session.queue.allSatisfy {
+                        $0.externalPlugin?.pluginID == session.currentTrack.externalPlugin?.pluginID
+                    }
+                    && session.currentTrack.externalPlugin != nil
+                let isCurrentProviderQueue = session.queue.allSatisfy {
+                    $0.externalPlugin == nil
+                        && ($0.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue
+                }
                 guard session.allowsMixedProviders || isBilibiliQueue
-                        || (session.currentTrack.platformSong?.source.rawValue ?? "netease") == MusicProviderContext.shared.current.rawValue else {
+                        || isSinglePluginQueue || isCurrentProviderQueue else {
                     recentContexts = []
                     return
                 }

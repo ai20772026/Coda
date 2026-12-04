@@ -41,6 +41,7 @@ struct Track: Codable, Hashable, Identifiable {
     let id: Int
     let name: String
     let platformSong: ProviderSong?
+    let externalPlugin: ExternalPluginTrackReference?
     let artists: [ArtistRef]
     let album: AlbumRef
     let durationMS: Int
@@ -59,9 +60,12 @@ struct Track: Codable, Hashable, Identifiable {
     var artistNames: String { artists.map(\.name).joined(separator: " / ") }
     var duration: TimeInterval { TimeInterval(durationMS) / 1000 }
     var subtitle: String? { transNames.first ?? alias.first }
+    var identityKey: String {
+        externalPlugin?.identityKey ?? platformSong?.identityKey ?? "netease-\(id)"
+    }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, platformSong
+        case id, name, platformSong, externalPlugin
         case ar, artists
         case al, album
         case dt, duration
@@ -73,6 +77,7 @@ struct Track: Codable, Hashable, Identifiable {
         self.id = id
         name = song.name
         platformSong = song
+        externalPlugin = nil
         self.artists = artists
         self.album = album
         durationMS = Int(song.duration * 1000)
@@ -87,11 +92,33 @@ struct Track: Codable, Hashable, Identifiable {
         embeddedPrivilege = nil
     }
 
+    init(id: Int, name: String, externalPlugin: ExternalPluginTrackReference,
+         artists: [ArtistRef], album: AlbumRef, durationMS: Int,
+         alias: [String] = []) {
+        self.id = id
+        self.name = name
+        platformSong = nil
+        self.externalPlugin = externalPlugin
+        self.artists = artists
+        self.album = album
+        self.durationMS = max(0, durationMS)
+        self.alias = alias
+        transNames = []
+        fee = 0
+        mvID = 0
+        trackNo = 0
+        disc = nil
+        noCopyright = false
+        isCloud = false
+        embeddedPrivilege = nil
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = try c.decode(Int.self, forKey: .id)
         name = (try? c.decode(String.self, forKey: .name)) ?? ""
         platformSong = try c.decodeIfPresent(ProviderSong.self, forKey: .platformSong)
+        externalPlugin = try c.decodeIfPresent(ExternalPluginTrackReference.self, forKey: .externalPlugin)
         let kugouRefs = platformSong.flatMap { $0.source == .kugou ? PlatformMusicAPI.kugouReferences($0) : nil }
         artists = kugouRefs?.0 ?? (try? c.decode([ArtistRef].self, forKey: .ar))
             ?? (try? c.decode([ArtistRef].self, forKey: .artists)) ?? []
@@ -118,6 +145,7 @@ struct Track: Codable, Hashable, Identifiable {
         try c.encode(id, forKey: .id)
         try c.encode(name, forKey: .name)
         try c.encodeIfPresent(platformSong, forKey: .platformSong)
+        try c.encodeIfPresent(externalPlugin, forKey: .externalPlugin)
         try c.encode(artists, forKey: .ar)
         try c.encode(album, forKey: .al)
         try c.encode(durationMS, forKey: .dt)
@@ -166,7 +194,7 @@ extension Track {
     /// with the VIP check widened to cover 黑胶 SVIP (vipType 110 etc).
     func playability(privilege: TrackPrivilege?, isLoggedIn: Bool, vipType: Int) -> TrackPlayability {
         // Other platforms enforce membership and availability when resolving their URL.
-        if platformSong != nil { return .playable }
+        if platformSong != nil || externalPlugin != nil { return .playable }
         let privilege = privilege ?? embeddedPrivilege
         if let pl = privilege?.pl, pl > 0 { return .playable }
         if isLoggedIn, privilege?.cs == true { return .playable }
@@ -195,6 +223,7 @@ extension Array where Element == Track {
 
 extension Track {
     var musicShareURL: URL? {
+        if let externalPlugin { return externalPlugin.shareURL }
         guard let song = platformSong else { return URL(string: "https://music.163.com/#/song?id=\(id)") }
         if song.source == .bilibili, let reference = song.bilibili {
             let page = reference.page > 1 ? "?p=\(reference.page)" : ""

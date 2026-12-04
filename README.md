@@ -167,13 +167,15 @@
 
 ## 插件管理与社区商店
 
-在「设置」中可以分别管理 MusicFree 与 MyGo Music 插件：
+在「设置」的「音源」分组中可以分别管理 MusicFree 插件、MyGo Music 插件和自定义音源：
 
-- **MusicFree**：从本地文件或 HTTPS 链接导入 JavaScript 插件，可启用、更新、删除，并编辑插件声明的用户变量。
-- **MyGo Music**：从 GitHub 仓库安装插件，按 `plugin.json` 展示并编辑插件设置；密码类设置保存在系统 Keychain。更新时保留已有设置。
+- **MusicFree**：从本地文件或 HTTPS 链接导入 JavaScript 插件，可启用、更新、删除，并编辑插件声明的用户变量。启用插件会加入歌曲搜索，播放时调用 `getMediaSource`。
+- **MyGo Music**：从 GitHub 仓库安装插件，按 `plugin.json` 展示并编辑插件设置；密码类设置保存在系统 Keychain。设置页可调用插件的登录、退出和账户接口；搜索、播放、账户收藏状态及收藏操作分别调用插件导出函数。
 - **社区插件商店**：按 MyGo Music 上游约定的 `mygo-music-plugin` GitHub topic 浏览公开仓库，支持关键词搜索、星标排序、分页和一键安装；目录结果缓存一小时。安装前请检查仓库内容并确认信任插件作者。
 
-**当前范围：**Coda 已支持插件导入、管理和设置，但插件 JavaScript 尚未接入应用运行时，因此插件暂时不会参与歌曲搜索、播放或歌词获取。
+插件音源作为独立来源加入 Coda 的综合歌曲搜索，不替换现有平台；每首插件歌曲保留插件身份，播放时使用插件返回的 URL 和请求头。MyGo 收藏与 Coda 当前登录的平台账号隔离。MyGo 插件的 `fetch` 按 `plugin.json` 的 `permissions.network` 限制；MusicFree 格式没有网络权限清单，因此可访问任意网络地址。安装前请检查脚本并确认信任来源。
+
+**兼容范围：**当前接入 MyGo 的歌曲搜索、播放、账户登录/退出和歌曲收藏；暂未接入 MyGo 的专辑、歌手、歌单、节目、评论等其他页面和导出接口。运行时支持单文件 ES 导出、`host.storage`、受权限限制的 `fetch`、`host.openURL` 和本地重定向登录。`webSignIn`、扫码提示 UI、多文件 `import`、`host.spawn` 和 MusicFree 第三方 `require` 模块尚未实现；依赖这些能力的插件可能无法运行。MyGo GitHub 安装目前读取默认分支的 `plugin.json` 与单个入口脚本，不处理上游平台专用 release ZIP/原生二进制；`requestHeaders` 暂不支持 `{storage:key}`、设置值动态 host 和图片请求头。Coda 也尚未实现 MyGo 权限变更确认。插件音源暂不提供 Coda 歌词获取和离线缓存。
 
 ## 下载
 

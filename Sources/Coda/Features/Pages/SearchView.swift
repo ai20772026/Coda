@@ -505,12 +505,23 @@ final class SearchViewModel: ObservableObject {
         async let kugou = searchSongs(on: .kugou, keyword: keyword, limit: limit, offset: offset)
         async let qishui = searchSongs(on: .qishui, keyword: keyword, limit: limit, offset: offset)
         async let bodian = searchSongs(on: .bodian, keyword: keyword, limit: limit, offset: offset)
+        async let musicFree = ExternalPluginRegistry.musicFree.searchSongs(keyword, limit: limit, offset: offset)
+        async let myGo = ExternalPluginRegistry.myGo.searchSongs(keyword, limit: limit, offset: offset)
         #if os(iOS)
         async let bilibili = searchBilibili(keyword: keyword, limit: limit, offset: offset)
-        let pages = await [netease, qq, kugou, qishui, bodian, bilibili]
+        var pages = await [netease, qq, kugou, qishui, bodian, bilibili]
         #else
-        let pages = await [netease, qq, kugou, qishui, bodian]
+        var pages = await [netease, qq, kugou, qishui, bodian]
         #endif
+        let externalPages = await musicFree + myGo
+        let externalTracks = externalPages.flatMap(\.tracks)
+        Task { @MainActor in
+            await AccountStore.shared.refreshExternalFavoriteStatus(for: externalTracks)
+        }
+        pages.append(contentsOf: externalPages.map {
+            ProviderSongSearchPage(source: $0.source, tracks: $0.tracks,
+                                  hasMore: $0.hasMore, error: $0.error)
+        })
         let currentProvider = MusicProviderContext.shared.current
         let ordered = pages.sorted {
             if $0.source == currentProvider.name { return true }

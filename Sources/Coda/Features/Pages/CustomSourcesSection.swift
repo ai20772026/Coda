@@ -173,6 +173,27 @@ struct CustomSourcesSection: View {
                 Button { store.measureLatencies() } label: {
                     actionLabel(store.isMeasuringLatency ? "正在检测延迟…" : "检测延迟", systemImage: "speedometer")
                 }
+
+                struct CustomSourcesManagementView: View {
+                    @StateObject private var presentation = CustomSourcesPresentation()
+                    @StateObject private var fileImporter = FilePicker()
+                    #if os(iOS)
+                    @State private var editMode: EditMode = .inactive
+                    #endif
+
+                    var body: some View {
+                        Form {
+                            CustomSourcesSection(presentation: presentation)
+                        }
+                        .pageFormStyle()
+                        .modifier(CustomSourcesPresenter(presentation: presentation))
+                        .filePickerHost(fileImporter)
+                        #if os(iOS)
+                        .environment(\.editMode, $editMode)
+                        #endif
+                        .navigationTitle("自定义音源")
+                    }
+                }
                 .modifier(AccountActionStyle())
                 .disabled(store.isMeasuringLatency)
             }

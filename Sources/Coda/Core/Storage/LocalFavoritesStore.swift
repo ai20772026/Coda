@@ -70,6 +70,6 @@ final class LocalFavoritesStore: ObservableObject {
     }
 
     private static func identityKey(for track: Track) -> String {
-        track.platformSong?.identityKey ?? "netease-\(track.id)"
+        track.identityKey
     }
 }

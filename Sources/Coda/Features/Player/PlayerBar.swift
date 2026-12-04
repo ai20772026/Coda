@@ -263,6 +263,7 @@ private struct PlayerFavoriteButtonBody: View {
     @State private var isUpdating = false
 
     private var canChangeFavorite: Bool {
+        if track?.externalPlugin?.kind == .myGo { return true }
         #if os(iOS)
         if let track, track.platformSong?.source == .bilibili {
             return BilibiliIOSAPI.shared.isLoggedIn

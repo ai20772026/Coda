@@ -1,0 +1,790 @@
+import Foundation
+import JavaScriptCore
+import Network
+import Security
+import CommonCrypto
+import CryptoKit
+#if os(iOS)
+import UIKit
+#elseif os(macOS)
+import AppKit
+#endif
+
+final class ExternalPluginRuntime: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    enum RuntimeError: LocalizedError {
+        case disabled
+        case unsupported(String)
+        case failed(String)
+        case timedOut
+        case unavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .disabled: return "插件已停用"
+            case .unsupported(let feature): return "插件不支持：\(feature)"
+            case .failed(let message): return message
+            case .timedOut: return "插件请求超时"
+            case .unavailable: return "无法创建插件运行环境"
+            }
+        }
+    }
+
+    private let plugin: ExternalPlugin
+    private let queue = DispatchQueue(label: "wow.caicai.coda.external-plugin")
+    private var session: URLSession!
+    private var context: JSContext?
+    private var calls: [String: CheckedContinuation<String, Error>] = [:]
+    private var tasks: [String: URLSessionTask] = [:]
+    private var timers: [Int: DispatchWorkItem] = [:]
+    private var nextTimerID = 0
+    private var redirectListeners: [String: NWListener] = [:]
+    private var redirectTimeouts: [String: DispatchWorkItem] = [:]
+    private var storage: [String: Any]
+    private var closed = false
+
+    init(plugin: ExternalPlugin) throws {
+        guard plugin.isEnabled else { throw RuntimeError.disabled }
+        self.plugin = plugin
+        storage = try Self.loadStorage(pluginID: plugin.id)
+        super.init()
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpCookieStorage = nil
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieAcceptPolicy = .never
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 30
+        session = URLSession(configuration: configuration, delegate: self, delegateQueue: nil)
+    }
+
+    deinit {
+        session.invalidateAndCancel()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        guard let host = request.url?.host?.lowercased(), permits(host: host) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
+    }
+
+    func invoke(_ function: String, arguments: [Any], timeout: TimeInterval = 30) async throws -> String {
+        guard plugin.isEnabled else { throw RuntimeError.disabled }
+        guard let encoded = Self.json(arguments) else { throw RuntimeError.failed("插件参数无法序列化") }
+        let id = UUID().uuidString
+        return try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<String, Error>) in
+            queue.async { [self] in
+                guard !closed else {
+                    continuation.resume(throwing: RuntimeError.disabled)
+                    return
+                }
+                do {
+                    let context = try prepareContext()
+                    calls[id] = continuation
+                    context.objectForKeyedSubscript("__coda_invoke")?.call(withArguments: [function, encoded, id])
+                    if let exception = takeException(context) {
+                        finish(id, .failure(RuntimeError.failed(exception)))
+                        return
+                    }
+                    queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
+                        self?.finish(id, .failure(RuntimeError.timedOut))
+                    }
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func close() {
+        queue.async { [self] in
+            closed = true
+            tasks.values.forEach { $0.cancel() }
+            tasks.removeAll()
+            timers.values.forEach { $0.cancel() }
+            timers.removeAll()
+            redirectListeners.values.forEach { $0.cancel() }
+            redirectListeners.removeAll()
+            redirectTimeouts.values.forEach { $0.cancel() }
+            redirectTimeouts.removeAll()
+            for id in Array(calls.keys) { finish(id, .failure(RuntimeError.disabled)) }
+            context = nil
+        }
+    }
+
+    static func removeStorage(pluginID: String) throws {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: storageService,
+            kSecAttrAccount as String: pluginID,
+        ]
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw RuntimeError.failed("插件登录数据删除失败（\(status)）")
+        }
+    }
+
+    private func prepareContext() throws -> JSContext {
+        if let context { return context }
+        guard let context = JSContext(virtualMachine: JSVirtualMachine()) else { throw RuntimeError.unavailable }
+        context.name = "Coda plugin: \(plugin.name)"
+        context.exceptionHandler = { [weak context] _, exception in context?.exception = exception }
+        installHost(in: context)
+        let bootstrap: String
+        switch plugin.manifest {
+        case .some:
+            bootstrap = try Self.myGoBootstrap(plugin.script)
+        case .none:
+            bootstrap = Self.musicFreeBootstrap(plugin.script, userVariables: plugin.settingValues)
+        }
+        self.context = context
+        context.evaluateScript(bootstrap)
+        if let exception = takeException(context) {
+            self.context = nil
+            throw RuntimeError.failed("插件加载失败：\(exception)")
+        }
+        return context
+    }
+
+    private func installHost(in context: JSContext) {
+        let completion: @convention(block) (String, String) -> Void = { [weak self] id, raw in
+            guard let self else { return }
+            self.queue.async {
+                guard let object = raw.data(using: .utf8)
+                    .flatMap({ try? JSONSerialization.jsonObject(with: $0) }) as? [String: Any] else {
+                    self.finish(id, .failure(RuntimeError.failed("插件返回了无效响应")))
+                    return
+                }
+                if let error = object["error"] as? String {
+                    self.finish(id, .failure(RuntimeError.failed(error)))
+                } else {
+                    self.finish(id, .success(object["value"] as? String ?? "null"))
+                }
+            }
+        }
+        context.setObject(completion, forKeyedSubscript: "__coda_complete" as NSString)
+
+        let fetch: @convention(block) (String, String, String, String) -> Void = { [weak self] id, url, method, options in
+            guard let self else { return }
+            self.queue.async { self.performFetch(id: id, urlString: url, method: method, options: options) }
+        }
+        context.setObject(fetch, forKeyedSubscript: "__coda_fetch" as NSString)
+        let redirect: @convention(block) (String, String) -> Void = { [weak self] id, options in
+            guard let self else { return }
+            self.queue.async { self.waitForRedirect(id: id, options: options) }
+        }
+        context.setObject(redirect, forKeyedSubscript: "__coda_wait_redirect" as NSString)
+        let openURL: @convention(block) (String) -> Bool = { [weak self] address in
+            guard let self, let url = URL(string: address),
+                  ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+                  url.host != nil else { return false }
+            #if os(iOS)
+            DispatchQueue.main.async { UIApplication.shared.open(url) }
+            #elseif os(macOS)
+            DispatchQueue.main.async { NSWorkspace.shared.open(url) }
+            #endif
+            return true
+        }
+        context.setObject(openURL, forKeyedSubscript: "__coda_open_url" as NSString)
+        let md5: @convention(block) (String) -> String = { text in
+            Insecure.MD5.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        let aesECB: @convention(block) (String, String) -> String? = { key, text in
+            Self.aesECBEncrypt(key: key, text: text)
+        }
+        context.setObject(md5, forKeyedSubscript: "__coda_md5" as NSString)
+        context.setObject(aesECB, forKeyedSubscript: "__coda_aes_ecb" as NSString)
+
+        let host = JSValue(newObjectIn: context)
+        #if os(iOS)
+        host?.setObject("ios", forKeyedSubscript: "platform" as NSString)
+        #elseif os(macOS)
+        host?.setObject("darwin", forKeyedSubscript: "platform" as NSString)
+        #endif
+        host?.setObject("arm64", forKeyedSubscript: "arch" as NSString)
+        let setting: @convention(block) (String) -> String = { [values = plugin.settingValues] key in values[key] ?? "" }
+        host?.setObject(setting, forKeyedSubscript: "setting" as NSString)
+        host?.setObject({ Locale.preferredLanguages.first?.hasPrefix("zh") == true ? "zh-CN" : "en" } as @convention(block) () -> String,
+                        forKeyedSubscript: "language" as NSString)
+        host?.setObject({ $0 } as @convention(block) (String) -> String, forKeyedSubscript: "t" as NSString)
+
+        let storageAPI = JSValue(newObjectIn: context)
+        let storageGet: @convention(block) (String) -> String = { [weak self] key in
+            guard let self, let value = self.storage[key], let json = Self.json(value) else { return "null" }
+            return json
+        }
+        let storageSet: @convention(block) (String, String) -> Bool = { [weak self] key, raw in
+            guard let self, let data = raw.data(using: .utf8),
+                  let value = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return false }
+            self.storage[key] = value
+            do {
+                try Self.saveStorage(self.storage, pluginID: self.plugin.id)
+                return true
+            } catch {
+                return false
+            }
+        }
+        let storageRemove: @convention(block) (String) -> Bool = { [weak self] key in
+            guard let self else { return false }
+            self.storage.removeValue(forKey: key)
+            do {
+                try Self.saveStorage(self.storage, pluginID: self.plugin.id)
+                return true
+            } catch {
+                return false
+            }
+        }
+        storageAPI?.setObject(storageGet, forKeyedSubscript: "get" as NSString)
+        storageAPI?.setObject(storageSet, forKeyedSubscript: "set" as NSString)
+        storageAPI?.setObject(storageRemove, forKeyedSubscript: "remove" as NSString)
+        host?.setObject(storageAPI, forKeyedSubscript: "storage" as NSString)
+        let console = JSValue(newObjectIn: context)
+        let log: @convention(block) () -> Void = {}
+        for method in ["log", "info", "warn", "error", "debug"] {
+            console?.setObject(log, forKeyedSubscript: method as NSString)
+        }
+        context.setObject(console, forKeyedSubscript: "console" as NSString)
+        let setTimeout: @convention(block) (JSValue, Double) -> Int = { [weak self] callback, delay in
+            self?.schedule(callback, delay: delay) ?? 0
+        }
+        let clearTimeout: @convention(block) (Int) -> Void = { [weak self] id in
+            self?.timers.removeValue(forKey: id)?.cancel()
+        }
+        context.setObject(setTimeout, forKeyedSubscript: "__coda_set_timeout" as NSString)
+        context.setObject(clearTimeout, forKeyedSubscript: "__coda_clear_timeout" as NSString)
+        context.setObject(host, forKeyedSubscript: "__coda_host" as NSString)
+    }
+
+    private func performFetch(id: String, urlString: String, method: String, options: String) {
+        guard let url = URL(string: urlString), let host = url.host?.lowercased(),
+              ["http", "https"].contains(url.scheme?.lowercased() ?? ""),
+              permits(host: host) else {
+            completeFetch(id, ["error": "网络请求超出插件权限"])
+            return
+        }
+        guard let data = options.data(using: .utf8),
+              let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            completeFetch(id, ["error": "网络请求参数无效"])
+            return
+        }
+        var request = URLRequest(url: url, timeoutInterval: min(max(values["timeout"] as? Double ?? 30, 1), 60))
+        request.httpMethod = method.uppercased()
+        for (name, value) in values["headers"] as? [String: Any] ?? [:] {
+            request.setValue(String(describing: value), forHTTPHeaderField: name)
+        }
+        if let body = values["body"], !(body is NSNull) {
+            if let text = body as? String {
+                request.httpBody = Data(text.utf8)
+            } else if JSONSerialization.isValidJSONObject(body) {
+                request.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            }
+        }
+        let task = session.dataTask(with: request) { [weak self] body, response, error in
+            guard let self else { return }
+            self.queue.async {
+                self.tasks.removeValue(forKey: id)
+                if let error {
+                    self.completeFetch(id, ["error": error.localizedDescription])
+                    return
+                }
+                let http = response as? HTTPURLResponse
+                let headers = (http?.allHeaderFields ?? [:]).reduce(into: [String: String]()) {
+                    $0[String(describing: $1.key).lowercased()] = String(describing: $1.value)
+                }
+                self.completeFetch(id, [
+                    "status": http?.statusCode ?? 0,
+                    "statusCode": http?.statusCode ?? 0,
+                    "statusText": HTTPURLResponse.localizedString(forStatusCode: http?.statusCode ?? 0),
+                    "url": response?.url?.absoluteString ?? url.absoluteString,
+                    "headers": headers,
+                    "body": String(data: body ?? Data(), encoding: .utf8) ?? "",
+                ])
+            }
+        }
+        tasks[id] = task
+        task.resume()
+    }
+
+    private func completeFetch(_ id: String, _ response: [String: Any]) {
+        guard let context, let json = Self.json(response) else { return }
+        context.objectForKeyedSubscript("__coda_fetch_complete")?.call(withArguments: [id, json])
+        _ = takeException(context)
+    }
+
+    private func waitForRedirect(id: String, options: String) {
+        guard let data = options.data(using: .utf8),
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let number = value["port"] as? NSNumber, (1...65535).contains(number.intValue),
+              let path = value["path"] as? String, path.isEmpty || path.hasPrefix("/"),
+              let networkPermission = plugin.manifest?.permissions?.network, !networkPermission.isEmpty,
+              let port = NWEndpoint.Port(rawValue: number.uint16Value) else {
+            completeRedirect(id, result: .failure(RuntimeError.failed("重定向监听参数无效或缺少 network 权限")))
+            return
+        }
+        do {
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: port)
+            let listener = try NWListener(using: parameters)
+            redirectListeners[id] = listener
+            listener.newConnectionHandler = { [weak self, weak listener] connection in
+                guard let self else { return }
+                connection.start(queue: self.queue)
+                self.receiveRedirectRequest(connection, listener: listener, id: id,
+                                            path: path,
+                                            page: value["page"] as? String
+                                                ?? "You're signed in. You can close this page.",
+                                            accumulated: Data())
+            }
+
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self else { return }
+                if case .failed(let error) = state {
+                    listener?.cancel()
+                    self.completeRedirect(id, result: .failure(error))
+                }
+            }
+            listener.start(queue: queue)
+            let timeoutMilliseconds = (value["timeout"] as? NSNumber)?.doubleValue ?? 0
+            let timeout = timeoutMilliseconds > 0
+                ? min(max(timeoutMilliseconds / 1000, 0.1), 600) : 180
+            let work = DispatchWorkItem { [weak self, weak listener] in
+                listener?.cancel()
+                self?.completeRedirect(id, result: .failure(RuntimeError.timedOut))
+            }
+            redirectTimeouts[id] = work
+            queue.asyncAfter(deadline: .now() + timeout, execute: work)
+        } catch {
+            completeRedirect(id, result: .failure(error))
+        }
+    }
+
+    private func receiveRedirectRequest(_ connection: NWConnection, listener: NWListener?,
+                                        id: String, path: String, page: String, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) {
+            [weak self, weak listener] data, _, complete, error in
+            guard let self else { return }
+            var requestData = accumulated
+            if let data { requestData.append(data) }
+            guard requestData.count <= 32_768 else {
+                connection.cancel()
+                return
+            }
+            if error != nil {
+                connection.cancel()
+                return
+            }
+            guard let request = String(data: requestData, encoding: .utf8) else {
+                connection.cancel()
+                return
+            }
+            guard request.contains("\r\n\r\n") else {
+                guard !complete else {
+                    connection.cancel()
+                    return
+                }
+                self.receiveRedirectRequest(connection, listener: listener, id: id,
+                                            path: path, page: page, accumulated: requestData)
+                return
+            }
+            guard let firstLine = request.components(separatedBy: "\r\n").first,
+                  let target = firstLine.split(separator: " ").dropFirst().first,
+                  let components = URLComponents(string: "http://127.0.0.1\(target)"),
+                  path.isEmpty || components.path == path else {
+                let body = "Not found"
+                let response = "HTTP/1.1 404 Not Found\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+                return
+            }
+            var query: [String: String] = [:]
+            for item in components.queryItems ?? [] {
+                query[item.name] = item.value ?? ""
+            }
+            let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(page.utf8.count)\r\nConnection: close\r\n\r\n\(page)"
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            listener?.cancel()
+            self.completeRedirect(id, result: .success(query))
+        }
+    }
+
+    private func completeRedirect(_ id: String, result: Result<[String: String], Error>) {
+        redirectListeners.removeValue(forKey: id)?.cancel()
+        redirectTimeouts.removeValue(forKey: id)?.cancel()
+        guard let context else { return }
+        switch result {
+        case .success(let query):
+            guard let raw = Self.json(query) else {
+                context.objectForKeyedSubscript("__coda_redirect_failed")?
+                    .call(withArguments: [id, "登录回调无效"])
+                return
+            }
+            context.objectForKeyedSubscript("__coda_redirect_complete")?.call(withArguments: [id, raw])
+        case .failure(let error):
+            context.objectForKeyedSubscript("__coda_redirect_failed")?
+                .call(withArguments: [id, error.localizedDescription])
+        }
+        _ = takeException(context)
+    }
+
+    private func finish(_ id: String, _ result: Result<String, Error>) {
+        calls.removeValue(forKey: id)?.resume(with: result)
+    }
+
+    private func schedule(_ callback: JSValue, delay: Double) -> Int {
+        nextTimerID += 1
+        let id = nextTimerID
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let context = self.context, !self.closed else { return }
+            self.timers.removeValue(forKey: id)
+            callback.call(withArguments: [])
+            _ = self.takeException(context)
+        }
+        timers[id] = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(Int(max(0, min(delay, 600_000)))), execute: work)
+        return id
+    }
+
+    private func takeException(_ context: JSContext) -> String? {
+        guard let exception = context.exception else { return nil }
+        context.exception = nil
+        return exception.toString()
+    }
+
+    private func permits(host: String) -> Bool {
+        guard let permissions = plugin.manifest?.permissions?.network else { return plugin.manifest == nil }
+        return permissions.contains { rule in
+            let rule = rule.lowercased()
+            if rule == "*" { return true }
+            if rule.hasPrefix("*.") { return host.hasSuffix(String(rule.dropFirst())) }
+            return rule == host
+        }
+    }
+
+    private static func myGoBootstrap(_ source: String) throws -> String {
+        if source.range(of: #"^\s*import\s|^\s*export\s+\*|\bimport\s*\("#,
+                        options: [.regularExpression, .anchorsMatchLines]) != nil {
+            throw RuntimeError.unsupported("MyGo 多文件 import")
+        }
+        guard let module = myGoModule(source) else { throw RuntimeError.failed("MyGo 插件没有可用导出") }
+        return "\(bridge)\n(function(){ const host = globalThis.__coda_host; \(module.source); globalThis.__coda_plugin = { \(module.exports) }; })();"
+    }
+
+    private static func musicFreeBootstrap(_ source: String, userVariables: [String: String]) -> String {
+        let userValues = ExternalPluginRuntime.json(userVariables)
+        return """
+        \(bridge)
+        (function() {
+          const module = { exports: {} };
+          const exports = module.exports;
+          const env = {
+            appVersion: "1.0.0",
+            os: "\(platform)",
+            lang: globalThis.__coda_host.language(),
+            getUserVariables: function() { return \(userValues ?? "{}"); },
+            get userVariables() { return this.getUserVariables(); }
+          };
+          const process = { platform: "\(platform)", version: "1.0.0", env: env };
+          const require = function(name) {
+            if (name === "url") return { URL: URL, URLSearchParams: URLSearchParams };
+            throw new Error("MusicFree require is not available: " + name);
+          };
+          (function(require, __musicfree_require, module, exports, console, env, URL, process) {
+            \(source)
+          })(require, require, module, module.exports, console, env, URL, process);
+          globalThis.__coda_plugin = module.exports.default || module.exports;
+        })();
+        """
+    }
+
+    private static func myGoModule(_ source: String) -> (source: String, exports: String)? {
+        var source = source
+        var exports: [String] = []
+        let declarations = #"export\s+(async\s+)?(function|const|let|var|class)\s+([A-Za-z_$][A-Za-z0-9_$]*)"#
+        guard let regex = try? NSRegularExpression(pattern: declarations) else { return nil }
+        let ns = source as NSString
+        for match in regex.matches(in: source, range: NSRange(location: 0, length: ns.length)).reversed() {
+            guard let nameRange = Range(match.range(at: 3), in: source),
+                  let fullRange = Range(match.range, in: source) else { continue }
+            let async = match.range(at: 1).location == NSNotFound ? "" : "async "
+            let type = ns.substring(with: match.range(at: 2))
+            let name = String(source[nameRange])
+            exports.append("\(name): \(name)")
+            source.replaceSubrange(fullRange, with: "\(async)\(type) ")
+        }
+        let named = #"(?m)^\s*export\s*\{([^}]+)\}\s*;?\s*$"#
+        if let regex = try? NSRegularExpression(pattern: named) {
+            let ns = source as NSString
+            for match in regex.matches(in: source, range: NSRange(location: 0, length: ns.length)).reversed() {
+                let items = ns.substring(with: match.range(at: 1))
+                for item in items.split(separator: ",") {
+                    let names = item.split(whereSeparator: \.isWhitespace).map(String.init)
+                    guard let local = names.first else { continue }
+                    exports.append("\(names.count > 2 ? names[2] : local): \(local)")
+                }
+                if let range = Range(match.range, in: source) { source.replaceSubrange(range, with: "") }
+            }
+        }
+        guard !exports.isEmpty else { return nil }
+        return (source, exports.reversed().joined(separator: ", "))
+    }
+
+    private static let bridge = """
+    (function() {
+      const pending = new Map();
+      let next = 0;
+      const storage = globalThis.__coda_host.storage;
+      const nativeGet = storage.get;
+      const nativeSet = storage.set;
+      const nativeRemove = storage.remove;
+      globalThis.__coda_host.openURL = function(url) {
+        if (!__coda_open_url(url)) throw new Error("无法打开此 URL");
+      };
+      globalThis.__coda_host.crypto = {
+        md5: function(text) { return __coda_md5(String(text)); },
+        aesEcbEncrypt: function(key, text) {
+          const value = __coda_aes_ecb(String(key), String(text));
+          if (!value) throw new Error("AES-ECB 加密失败，请检查密钥长度");
+          return value;
+        }
+      };
+      globalThis.__coda_host.waitForRedirect = function(options) {
+        const id = String(++next);
+        return new Promise(function(resolve, reject) {
+          pending.set(id, { resolve: resolve, reject: reject });
+          __coda_wait_redirect(id, JSON.stringify(options || {}));
+        });
+      };
+      globalThis.__coda_host.signInPrompt = function() {
+        throw new Error("此 Coda 版本尚不支持 MyGo 扫码登录提示");
+      };
+      globalThis.__coda_host.webSignIn = function() {
+        return Promise.reject(new Error("此 Coda 版本尚不支持 MyGo 内嵌网页登录"));
+      };
+      globalThis.setTimeout = function(callback, delay) {
+        return __coda_set_timeout(callback, delay || 0);
+      };
+      globalThis.clearTimeout = function(id) { __coda_clear_timeout(id); };
+      storage.get = function(key) {
+        const value = nativeGet(key);
+        return value === "null" ? undefined : JSON.parse(value);
+      };
+      storage.set = function(key, value) {
+        if (!nativeSet(key, JSON.stringify(value))) throw new Error("could not save plugin data");
+      };
+      storage.remove = function(key) {
+        if (!nativeRemove(key)) throw new Error("could not remove plugin data");
+      };
+      class URLSearchParams {
+        constructor(value) {
+          this.pairs = [];
+          if (typeof value === "string") {
+            value.replace(/^\?/, "").split("&").filter(Boolean).forEach((part) => {
+              const pair = part.split("=");
+              this.append(decodeURIComponent(pair[0].replace(/\+/g, " ")),
+                decodeURIComponent((pair[1] || "").replace(/\+/g, " ")));
+            });
+          } else if (value && typeof value === "object") {
+            Object.keys(value).forEach((key) => this.append(key, value[key]));
+          }
+        }
+        append(key, value) { this.pairs.push([String(key), String(value)]); }
+        set(key, value) {
+          this.delete(key);
+          this.append(key, value);
+        }
+        get(key) {
+          const pair = this.pairs.find((item) => item[0] === String(key));
+          return pair ? pair[1] : null;
+        }
+        getAll(key) { return this.pairs.filter((item) => item[0] === String(key)).map((item) => item[1]); }
+        has(key) { return this.pairs.some((item) => item[0] === String(key)); }
+        delete(key) { this.pairs = this.pairs.filter((item) => item[0] !== String(key)); }
+        toString() {
+          return this.pairs.map((item) => encodeURIComponent(item[0]) + "="
+            + encodeURIComponent(item[1]).replace(/%20/g, "+")).join("&");
+        }
+        forEach(callback, receiver) {
+          this.pairs.forEach((item) => callback.call(receiver, item[1], item[0], this));
+        }
+        [Symbol.iterator]() { return this.pairs[Symbol.iterator](); }
+      }
+      class URL {
+        constructor(value, base) {
+          let address = String(value);
+          if (base && !/^[a-z][a-z0-9+.-]*:/i.test(address)) {
+            const parent = typeof base === "string" ? base : base.toString();
+            address = address.startsWith("/")
+              ? parent.replace(/^(https?:\/\/[^/]+).*$/, "$1") + address
+              : parent.replace(/\/[^/]*([?#].*)?$/, "/") + address;
+          }
+          const match = /^([a-z][a-z0-9+.-]*:)?(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/i.exec(address);
+          if (!match) throw new TypeError("Invalid URL");
+          this.protocol = match[1] || "";
+          this.host = match[2] || "";
+          this.hostname = this.host.split(":")[0];
+          this.pathname = match[3] || "";
+          this.hash = match[5] || "";
+          this._searchParams = new URLSearchParams(match[4] || "");
+        }
+        get search() {
+          const value = this._searchParams.toString();
+          return value ? "?" + value : "";
+        }
+        set search(value) { this._searchParams = new URLSearchParams(value); }
+        get searchParams() { return this._searchParams; }
+        get origin() { return this.protocol + "//" + this.host; }
+        get href() { return this.toString(); }
+        toString() { return this.protocol + (this.host ? "//" + this.host : "")
+          + this.pathname + this.search + this.hash; }
+      }
+      globalThis.URL = globalThis.URL || URL;
+      globalThis.URLSearchParams = globalThis.URLSearchParams || URLSearchParams;
+      class Headers {
+        constructor(values) { this.values = values || {}; }
+        get(name) { return this.values[String(name).toLowerCase()] || null; }
+      }
+      class Response {
+        constructor(data) {
+          this.status = data.status || data.statusCode || 0;
+          this.statusCode = this.status;
+          this.statusText = data.statusText || "";
+          this.url = data.url || "";
+          this.headers = new Headers(data.headers);
+          this.ok = this.status >= 200 && this.status < 300;
+          this._body = data.body || "";
+        }
+        text() { return Promise.resolve(this._body); }
+        json() {
+          try { return Promise.resolve(JSON.parse(this._body)); }
+          catch (error) { return Promise.reject(error); }
+        }
+      }
+      globalThis.fetch = function(input, init) {
+        const address = typeof input === "string" ? input : (input.url || input.href || input.toString());
+        const options = init || {};
+        const id = String(++next);
+        return new Promise(function(resolve, reject) {
+          pending.set(id, { resolve: resolve, reject: reject });
+          __coda_fetch(id, address, options.method || "GET", JSON.stringify(options));
+        });
+      };
+      globalThis.__coda_host.fetch = globalThis.fetch;
+      globalThis.__coda_fetch_complete = function(id, raw) {
+        const callback = pending.get(id);
+        if (!callback) return;
+        pending.delete(id);
+        const result = JSON.parse(raw);
+        if (result.error) callback.reject(new Error(result.error));
+        else callback.resolve(new Response(result));
+      };
+      globalThis.__coda_redirect_complete = function(id, raw) {
+        const callback = pending.get(id);
+        if (!callback) return;
+        pending.delete(id);
+        callback.resolve(JSON.parse(raw));
+      };
+      globalThis.__coda_redirect_failed = function(id, message) {
+        const callback = pending.get(id);
+        if (!callback) return;
+        pending.delete(id);
+        callback.reject(new Error(message));
+      };
+      globalThis.__coda_invoke = function(name, encoded, id) {
+        try {
+          const root = globalThis.__coda_plugin;
+          const fn = root && root[name];
+          if (typeof fn !== "function") throw new Error("插件未实现 " + name);
+          const args = JSON.parse(encoded);
+          Promise.resolve(fn.apply(root, args)).then(function(value) {
+            __coda_complete(id, JSON.stringify({ value: JSON.stringify(value === undefined ? null : value) }));
+          }, function(error) {
+            __coda_complete(id, JSON.stringify({ error: String(error && error.message || error) }));
+          });
+        } catch (error) {
+          __coda_complete(id, JSON.stringify({ error: String(error && error.message || error) }));
+        }
+      };
+    })();
+    """
+
+    private static var platform: String {
+        #if os(iOS)
+        "ios"
+        #elseif os(macOS)
+        "darwin"
+        #else
+        "unknown"
+        #endif
+    }
+
+    private static func json(_ value: Any) -> String? {
+        guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.fragmentsAllowed]) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    private static func aesECBEncrypt(key: String, text: String) -> String? {
+        let keyData = Data(key.utf8)
+        let input = Data(text.utf8)
+        guard [kCCKeySizeAES128, kCCKeySizeAES192, kCCKeySizeAES256].contains(keyData.count) else { return nil }
+        var output = Data(count: input.count + kCCBlockSizeAES128)
+        let outputCapacity = output.count
+        var written = 0
+        let status = output.withUnsafeMutableBytes { destination in
+            input.withUnsafeBytes { source in
+                keyData.withUnsafeBytes { material in
+                    CCCrypt(CCOperation(kCCEncrypt), CCAlgorithm(kCCAlgorithmAES),
+                            CCOptions(kCCOptionECBMode | kCCOptionPKCS7Padding),
+                            material.baseAddress, keyData.count, nil,
+                            source.baseAddress, input.count,
+                            destination.baseAddress, outputCapacity, &written)
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        return output.prefix(written).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static let storageService = CodaIdentity.keychainService("external-plugin-runtime")
+
+    private static func loadStorage(pluginID: String) throws -> [String: Any] {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: storageService,
+            kSecAttrAccount as String: pluginID,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return [:] }
+        guard status == errSecSuccess, let data = result as? Data,
+              let value = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw RuntimeError.failed("插件登录数据读取失败（\(status)）")
+        }
+        return value
+    }
+
+    private static func saveStorage(_ storage: [String: Any], pluginID: String) throws {
+        let data = try JSONSerialization.data(withJSONObject: storage, options: [.fragmentsAllowed])
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: storageService,
+            kSecAttrAccount as String: pluginID,
+        ]
+        let status = SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        let result: OSStatus
+        if status == errSecItemNotFound {
+            var insert = query
+            insert[kSecValueData as String] = data
+            insert[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            result = SecItemAdd(insert as CFDictionary, nil)
+        } else {
+            result = status
+        }
+        guard result == errSecSuccess else { throw RuntimeError.failed("插件登录数据保存失败（\(result)）") }
+    }
+}
